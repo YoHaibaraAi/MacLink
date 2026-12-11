@@ -34,7 +34,14 @@ final class Companion: ObservableObject {
     @Published private(set) var error = ""
     @Published var autoConnect: Bool { didSet { preferences.set(autoConnect, forKey: "autoConnect") } }
     @Published var autoShare: Bool { didSet { preferences.set(autoShare, forKey: "autoShare") } }
-    @Published var clipboard: Bool { didSet { preferences.set(clipboard, forKey: "clipboard"); textSync.reset(); publish() } }
+    @Published var clipboard: Bool {
+        didSet {
+            preferences.set(clipboard, forKey: "clipboard")
+            clipboardActive = false
+            textSync.reset()
+            publish()
+        }
+    }
     @Published var allowPower: Bool { didSet { preferences.set(allowPower, forKey: "power"); publish() } }
     @Published var autoWake: Bool { didSet { preferences.set(autoWake, forKey: "autoWake") } }
     @Published var standby: Bool { didSet { preferences.set(standby, forKey: "standby"); refreshPower() } }
@@ -55,6 +62,8 @@ final class Companion: ObservableObject {
     private var lastProfile: PeerProfile?
     private var lastPowerCommand = -Double.infinity
     private var clipboardActive = false
+    private var waitingForPermissions = false
+    private var sessionActivity: NSObjectProtocol?
     private var screensOff = false
     private var timer: Timer?
     private var tick = 0
@@ -69,7 +78,9 @@ final class Companion: ObservableObject {
         self.store = store
         self.preferences = preferences
         self.textSync = textSync
-        preferences.register(defaults: ["autoConnect": true, "acOnly": true, "delay": 100, "escape": 53])
+        // Registered defaults never overwrite an explicit opt-out or an emergency pause.
+        preferences.register(defaults: ["autoConnect": true, "autoShare": true, "resume": true,
+                                        "clipboard": true, "acOnly": true, "delay": 100, "escape": 53])
         autoConnect = preferences.bool(forKey: "autoConnect")
         autoShare = preferences.bool(forKey: "autoShare")
         clipboard = preferences.bool(forKey: "clipboard")
@@ -93,7 +104,15 @@ final class Companion: ObservableObject {
             return true
         }
         sharing.$armed.dropFirst().sink { [weak self] armed in
-            if armed { self?.preferences.set(true, forKey: "resume") }
+            guard let self = self else { return }
+            self.clipboardActive = false
+            if armed {
+                self.waitingForPermissions = false
+                self.preferences.set(true, forKey: "resume")
+            }
+        }.store(in: &subscriptions)
+        sharing.$peerArmed.removeDuplicates().sink { [weak self] _ in
+            self?.clipboardActive = false
         }.store(in: &subscriptions)
         sharing.$selectedDisplay.sink { [weak self] id in self?.preferences.set(id, forKey: "display") }.store(in: &subscriptions)
         sharing.$edge.sink { [weak self] edge in self?.preferences.set(Int(edge.rawValue), forKey: "direction") }.store(in: &subscriptions)
@@ -147,6 +166,9 @@ final class Companion: ObservableObject {
     func end() {
         timeout?.cancel()
         timeout = nil
+        if let activity = sessionActivity { ProcessInfo.processInfo.endActivity(activity) }
+        sessionActivity = nil
+        waitingForPermissions = false
         verified = false
         session = nil
         invitation = nil
@@ -199,6 +221,8 @@ final class Companion: ObservableObject {
         do {
             try store.save(record)
             pair = record
+            // Both sides explicitly confirmed the new pairing and its displayed choices.
+            preferences.set(true, forKey: "resume")
             pending = nil
             session?.send(Frame(.saved, 0))
             if otherSaved { activate() }
@@ -209,11 +233,25 @@ final class Companion: ObservableObject {
         guard let session = session, !verified, pair != nil else { return }
         timeout?.cancel()
         code = ""
+        sessionActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                               reason: "MacLink 已配对设备通信与心跳")
         verified = true
         sharing.connect(controller: controller) { [weak session] in session?.send($0) }
         publish()
         onVerified?()
-        if autoShare && preferences.bool(forKey: "resume") { sharing.enable() }
+        enableIfRequested()
+    }
+
+    private func enableIfRequested() {
+        guard verified, pair != nil, autoShare, preferences.bool(forKey: "resume"), !sharing.armed else { return }
+        waitingForPermissions = !sharing.hasInputPermissions
+        sharing.enable()
+    }
+
+    func permissionsBecameReady() {
+        guard waitingForPermissions else { return }
+        waitingForPermissions = false
+        enableIfRequested()
     }
 
     func forget(notify: Bool = true) {
@@ -224,9 +262,7 @@ final class Companion: ObservableObject {
             try store.delete()
             pair = nil
             preferences.set(false, forKey: "resume")
-            clipboard = false
             allowPower = false
-            autoShare = false
             abort?("已撤销信任")
         } catch { abort?("删除钥匙串记录失败 · " + error.localizedDescription) }
     }
@@ -244,6 +280,7 @@ final class Companion: ObservableObject {
                   info.monitors.count <= 32, info.monitors.allSatisfy({ $0.valid }),
                   Set(info.monitors.map(\.id)).count == info.monitors.count,
                   let direction = Edge(rawValue: info.direction) {
+            if profile?.clipboard != info.clipboard { clipboardActive = false }
             profile = info
             if !controller && sharing.edge != direction {
                 if sharing.phase != .local { sharing.disable("对端布局变更") }

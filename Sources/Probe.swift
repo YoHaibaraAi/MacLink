@@ -22,6 +22,7 @@ final class Probe: ObservableObject {
     private var session: ProbeSession?
     private var candidates: [NWEndpoint] = []
     private var attempts = 0
+    private var failures = 0
     private var retry: DispatchWorkItem?
     private var discoveryTimeout: DispatchWorkItem?
     private let clock = DateFormatter()
@@ -42,11 +43,16 @@ final class Probe: ObservableObject {
     }
 
     func start(_ role: Role, invitation: Invitation, p2p: Bool) {
+        failures = 0
+        log = []
+        begin(role, invitation: invitation, p2p: p2p)
+    }
+
+    private func begin(_ role: Role, invitation: Invitation, p2p: Bool) {
         stop()
         self.role = role
         self.p2p = p2p
         self.invitation = invitation
-        log = []
         running = true
         attempts = 0
         note("协议 v3 · \(role.rawValue) · P2P \(p2p ? "允许" : "关闭") · " + ProcessInfo.processInfo.operatingSystemVersionString)
@@ -156,19 +162,21 @@ final class Probe: ObservableObject {
                         return
                     }
                     if self.invitation?.key != pair.secret {
-                        self.start(self.role, invitation: Invitation(key: pair.secret), p2p: self.p2p)
+                        self.begin(self.role, invitation: Invitation(key: pair.secret), p2p: self.p2p)
                         return
                     }
                 }
                 if let parameters = self.reconnectParameters {
-                    self.update("等待重连")
+                    let delay = self.nextRetryDelay()
+                    self.update("连接中断 · 正在自动重连")
                     let work = DispatchWorkItem { [weak self] in
-                        self?.retry = nil
-                        if self?.candidates.isEmpty == true { self?.awaitDiscovery() }
-                        self?.connectIfPossible(parameters)
+                        guard let self = self, self.running else { return }
+                        self.retry = nil
+                        if self.candidates.isEmpty { self.awaitDiscovery() }
+                        self.connectIfPossible(parameters)
                     }
                     self.retry = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
                 } else { self.update("监听中 · 等待重新连接") }
             })
         session.authenticated = { [weak self, weak session] in
@@ -212,15 +220,47 @@ final class Probe: ObservableObject {
         route = ""
     }
 
+    private func nextRetryDelay() -> Double {
+        let delays = [0.5, 1, 2, 4, 8]
+        let delay = delays[failures]
+        failures = min(failures + 1, delays.count - 1)
+        return delay
+    }
+
     private func fail(_ error: Error) {
+        let reason = networkReason(error)
         stop()
-        update("网络服务失败 · " + networkReason(error))
+        // A failed NWBrowser/NWListener is terminal. Recreate it only for an existing pairing.
+        if let network = error as? NWError, case .dns(let code) = network, code == -65555 || code == -65570 {
+            update("网络服务失败 · " + reason)
+            return
+        }
+        guard let companion = companion, companion.autoConnect, companion.pair != nil else {
+            update("网络服务失败 · " + reason)
+            return
+        }
+        running = true
+        update("网络服务中断 · 正在自动重试 · " + reason)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.running else { return }
+            self.retry = nil
+            guard let companion = self.companion, companion.autoConnect, let pair = companion.pair else {
+                self.stop()
+                return
+            }
+            self.begin(self.role, invitation: Invitation(key: pair.secret), p2p: self.p2p)
+        }
+        retry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + nextRetryDelay(), execute: work)
     }
 
     func configure(_ companion: Companion) {
         self.companion = companion
         companion.abort = { [weak self] reason in self?.stop(); self?.update(reason) }
-        companion.onVerified = { [weak self] in self?.update("已连接 · 已验证身份") }
+        companion.onVerified = { [weak self] in
+            self?.failures = 0
+            self?.update("已连接 · 已验证身份")
+        }
     }
 
     func stop() {

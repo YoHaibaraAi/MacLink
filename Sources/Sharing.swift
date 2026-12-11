@@ -36,6 +36,7 @@ final class Sharing: ObservableObject {
         if !updated.contains(where: { $0.id == selectedDisplay }) { selectedDisplay = "" }
     }
 
+    var hasInputPermissions: Bool { device.permitted }
     var inputSafe: Bool { device.environmentOK && !device.secureInput && device.permitted }
     private let device: InputDevice
     private let remote: RemoteInput
@@ -75,6 +76,11 @@ final class Sharing: ObservableObject {
 
     func enable() {
         guard connected, !armed else { return }
+        guard hasInputPermissions else { message = "等待本机权限，请完成授权后重新检查。"; return }
+        guard device.environmentOK, !device.secureInput else {
+            message = "请解锁 Mac，并离开密码输入框后手动开启共享。"
+            return
+        }
         if let issue = device.start({ [weak self] in self?.physical($0, $1) ?? false }) {
             message = issue
             return
@@ -88,16 +94,16 @@ final class Sharing: ObservableObject {
         for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
             observe(workspace, name)
         }
-        observe(NotificationCenter.default, NSApplication.willTerminateNotification)
+        observe(NotificationCenter.default, NSApplication.willTerminateNotification, preserveResume: true)
         let center = NotificationCenter.default
         let token = center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.refreshDisplays() }
         observers.append((center, token))
         send?(Frame(.arm, 0))
     }
 
-    private func observe(_ center: NotificationCenter, _ name: Notification.Name) {
+    private func observe(_ center: NotificationCenter, _ name: Notification.Name, preserveResume: Bool = false) {
         let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-            self?.disable("系统会话或屏幕已变更，请重新启用共享。")
+            self?.disable("系统会话或屏幕已变更，请重新启用共享。", preserveResume: preserveResume)
         }
         observers.append((center, token))
     }

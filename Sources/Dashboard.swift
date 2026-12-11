@@ -127,6 +127,10 @@ struct Dashboard: View {
             Text("与 \(companion.peerName) 配对").font(.headline)
             Text(companion.code).font(.system(size: 28, weight: .semibold, design: .monospaced))
             Text("核对两台 Mac 显示的六位数字。双方确认后，配对密钥将保存在本机钥匙串。").foregroundColor(.secondary)
+            Toggle("连接后自动开启键鼠共享", isOn: $companion.autoShare)
+            Toggle("同步双方新复制的纯文本", isOn: $companion.clipboard)
+            Text("只与信任的 Mac 配对。同步的普通文本可能包含验证码等敏感信息。")
+                .font(.callout).foregroundColor(.secondary)
             HStack {
                 Button(companion.confirmed ? "等待另一台 Mac 确认" : "数字一致，确认配对") { companion.confirm() }
                     .disabled(companion.confirmed).buttonStyle(.borderedProminent)
@@ -256,8 +260,8 @@ struct Dashboard: View {
                 if !loginMessage.isEmpty { Text(loginMessage).foregroundColor(.secondary) }
             } else { Text("登录启动需要 macOS 13 或更高版本。") }
             Toggle("启动和掉线后自动连接已信任设备", isOn: $companion.autoConnect)
-            Toggle("连接后恢复上次启用的键鼠共享", isOn: $companion.autoShare)
-            Text("手动暂停或紧急切回后，须再次手动启用。").font(.callout).foregroundColor(.secondary)
+            Toggle("连接已信任设备后自动开启键鼠共享", isOn: $companion.autoShare)
+            Text("网络重连后自动恢复。手动暂停或紧急切回后，须在控制中心重新开启。").font(.callout).foregroundColor(.secondary)
         }
         card {
             Text("跨屏与输入").font(.headline)
@@ -345,6 +349,7 @@ struct Dashboard: View {
     }
     private func refreshAccess() {
         access = .current()
+        if access.ready { companion.permissionsBecameReady() }
         if let request = pending, !access.needs(request) { pending = nil }
         if let request = timedOut, !access.needs(request) { timedOut = nil }
     }
