@@ -79,7 +79,7 @@ protocol InputDevice: AnyObject {
     var keysHeld: Bool { get }
     func start(_ handler: @escaping (CGEventType, CGEvent) -> Bool) -> String?
     func stop()
-    func captureCursor() -> CursorCaptureResult
+    func captureCursor(on bounds: CGRect, onStep: ((DesktopStep) -> Void)?) -> Bool
     var cursorCaptured: Bool { get }
     func releaseCursor()
     func warp(_ p: CGPoint)
@@ -132,8 +132,6 @@ struct InputPermissions: Equatable {
         status(for: request) == .missing
     }
 }
-
-enum CursorCaptureResult { case waitingForFocus, captured, failed }
 
 // Quartz counts hides. Balance only our own successful calls, including partial failures.
 final class LocalCursor {
@@ -196,30 +194,29 @@ final class MacInput: InputDevice {
     private var source: CFRunLoopSource?
     private var handler: ((CGEventType, CGEvent) -> Bool)?
     private let cursor = LocalCursor()
-    private var requestedFocus = false
     private var restoreAttempt: DispatchWorkItem?
-    private var previousApp: NSRunningApplication?
-    private weak var parkedWindow: NSWindow?
-    var cursorCaptured: Bool { cursor.captured && NSApp.isActive }
+    private var surface: NSPanel?
+    private var anchor: CGPoint?
+    var cursorCaptured: Bool { anchor != nil }
 
-    func captureCursor() -> CursorCaptureResult {
+    func captureCursor(on bounds: CGRect, onStep: ((DesktopStep) -> Void)?) -> Bool {
         restoreAttempt?.cancel()
         restoreAttempt = nil
-        // Quartz needs the foreground app. Don't raise the dashboard over the user's workspace.
-        if !NSApp.isActive {
-            if !requestedFocus {
-                requestedFocus = true
-                previousApp = NSWorkspace.shared.frontmostApplication
-                parkedWindow = NSApp.windows.first {
-                    $0.canBecomeMain && $0.isVisible && !$0.isMiniaturized && !$0.styleMask.contains(.fullScreen)
-                }
-                parkedWindow?.orderOut(nil)
-                if #available(macOS 14, *) { NSApp.activate() }
-                else { NSApp.activate(ignoringOtherApps: true) }
-            }
-            return .waitingForFocus
-        }
-        return cursor.capture() ? .captured : .failed
+        guard anchor == nil, !bounds.isEmpty else { return false }
+        let point = PointerSurface.anchor(in: bounds)
+        surface = PointerSurface.show(at: point, onStep: onStep)
+        // Some macOS versions restrict Quartz disassociation to the active app.
+        // Keep an independent, nonactivating anchor for all other cases.
+        if NSApp.isActive { _ = cursor.capture() }
+        guard CGWarpMouseCursorPosition(point) == .success else { releaseCursor(); return false }
+        anchor = point
+        return true
+    }
+
+    private func keepPointerParked(_ event: CGEvent) {
+        guard let point = anchor, event.location != point else { return }
+        // Warping does not generate input events. Forward the original relative deltas.
+        if CGWarpMouseCursorPosition(point) != .success { anchor = nil }
     }
 
     private func restorePointer(retries: Int) {
@@ -233,22 +230,10 @@ final class MacInput: InputDevice {
     }
 
     func releaseCursor() {
+        anchor = nil
+        surface?.orderOut(nil)
+        surface = nil
         restorePointer(retries: 3)
-        guard requestedFocus else { return }
-        requestedFocus = false
-        let previous = previousApp
-        previousApp = nil
-        if let window = parkedWindow, !window.isVisible { window.orderBack(nil) }
-        parkedWindow = nil
-        if NSApp.isActive, let previous = previous, !previous.isTerminated,
-           previous.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            if #available(macOS 14, *) {
-                NSApp.yieldActivation(to: previous)
-                previous.activate(from: .current, options: [])
-            } else {
-                previous.activate(options: [.activateIgnoringOtherApps])
-            }
-        }
     }
 
     func start(_ handler: @escaping (CGEventType, CGEvent) -> Bool) -> String? {
@@ -262,7 +247,15 @@ final class MacInput: InputDevice {
             guard let context = context else { return Unmanaged.passUnretained(event) }
             let device = Unmanaged<MacInput>.fromOpaque(context).takeUnretainedValue()
             if event.getIntegerValueField(.eventSourceUserData) == MacInput.marker { return Unmanaged.passUnretained(event) }
-            return device.handler?(type, event) == true ? nil : Unmanaged.passUnretained(event)
+            if device.handler?(type, event) == true {
+                switch type {
+                case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+                    device.keepPointerParked(event)
+                default: break
+                }
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
         }
         guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                 eventsOfInterest: mask, callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque()),

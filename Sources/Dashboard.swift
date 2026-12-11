@@ -150,6 +150,10 @@ struct Dashboard: View {
         }
         if !access.ready { permissions }
         card { Arrangement(sharing: sharing, companion: companion, controller: desktop.role == .listen) }
+        if desktop.role == .listen {
+            Text("按住 Control 双指左右滑动，或按 Control + ← / → 切换对端桌面。三指和四指手势可在「偏好设置」中配置。")
+                .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
         card {
             HStack {
                 metric("传输接口", probe.route.isEmpty ? "—" : String(probe.route.prefix(while: { !$0.isWhitespace })))
@@ -265,6 +269,14 @@ struct Dashboard: View {
         }
         card {
             Text("跨屏与输入").font(.headline)
+            Toggle("用三指或四指左右滑动切换对端桌面", isOn: $sharing.relayTrackpad)
+                .disabled(sharing.phase != .local)
+                .onChange(of: sharing.relayTrackpad) { UserDefaults.standard.set($0, forKey: "relayTrackpad") }
+            Text("使用此选项前，请在主控的「系统设置 → 触控板 → 更多手势」关闭「轻扫切换全屏显示应用程序」，否则系统可能优先切换本机桌面。此系统设置也会影响本机操作。")
+                .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text("保留本机手势时，跨屏后按住 Control 双指左右滑动。请确保对端已启用 Control + ← / → 切换空间快捷键。")
+                .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            Divider()
             Picker("边缘停留时间", selection: $delay) {
                 ForEach([0, 100, 250, 500], id: \.self) { Text("\($0) ms").tag($0) }
             }.onChange(of: delay) { value in

@@ -19,6 +19,7 @@ enum Smoke {
     static func main() throws {
         permissions()
         savedSharingChoices()
+        desktopGestures()
         cursorLifecycle()
         let invite = Invitation(Invitation.generate())!
         check(Invitation("wrong") == nil, "invalid invitation rejected")

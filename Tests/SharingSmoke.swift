@@ -12,21 +12,22 @@ final class TestInput: InputDevice {
     var keysHeld = false
     var posted: [CGEvent] = []
     var cursor = CGPoint.zero
-    var captureResult = CursorCaptureResult.captured
-    var focused = true
-    private var captured = false
-    var cursorCaptured: Bool { focused && captured }
+    var allowCapture = true
+    var cursorCaptured = false
     var captures = 0, releases = 0
-    func captureCursor() -> CursorCaptureResult {
-        if captureResult == .captured && !captured {
-            captures += 1
-            captured = true
-        }
-        return captureResult
+    var swipe: ((DesktopStep) -> Void)?
+    func captureCursor(on bounds: CGRect, onStep: ((DesktopStep) -> Void)?) -> Bool {
+        guard allowCapture else { return false }
+        captures += 1
+        swipe = onStep
+        cursor = PointerSurface.anchor(in: bounds)
+        cursorCaptured = true
+        return true
     }
     func releaseCursor() {
-        if captured { releases += 1 }
-        captured = false
+        if captures > releases { releases += 1 }
+        swipe = nil
+        cursorCaptured = false
     }
     var handler: ((CGEventType, CGEvent) -> Bool)?
     init(_ bounds: CGRect) {
@@ -58,6 +59,35 @@ final class TestInput: InputDevice {
 }
 
 extension Smoke {
+    static func desktopGestures() {
+        var swipe = DesktopSwipe()
+        func points(_ count: Int, _ x: Double, _ y: Double = 0.5) -> [CGPoint] {
+            (0..<count).map { CGPoint(x: x + Double($0) * 0.04, y: y) }
+        }
+        check(swipe.update(points(2, 0.8)) == nil && swipe.update(points(2, 0.2)) == nil,
+              "two-finger scroll is not a desktop swipe")
+        check(swipe.update(points(3, 0.6)) == nil && swipe.update(points(3, 0.56)) == nil
+              && swipe.update(points(3, 0.38)) == .next && swipe.update(points(3, 0.2)) == nil,
+              "three-finger left swipe fires once after threshold")
+        _ = swipe.update([])
+        check(swipe.update(points(3, 0.6)) == nil && swipe.update(points(4, 0.25)) == nil
+              && swipe.update(points(4, 0.45)) == .previous,
+              "finger-count changes reset origin and four-finger right moves back")
+        _ = swipe.update([])
+        check(swipe.update(points(4, 0.5)) == nil && swipe.update(points(4, 0.49, 0.8)) == nil
+              && swipe.update(points(4, 0.2, 0.8)) == nil, "vertical gesture stays out of desktop navigation")
+        var scroll = DesktopScroll()
+        check(scroll.update(x: 90, y: 0, control: false, began: true, momentum: false, time: 1) == .pass
+              && scroll.update(x: 1, y: 70, control: true, began: true, momentum: false, time: 2) == .pass,
+              "normal horizontal scrolling and control-vertical scrolling pass through")
+        check(scroll.update(x: -20, y: 1, control: true, began: true, momentum: false, time: 3) == .consume
+              && scroll.update(x: -24, y: 0, control: true, began: false, momentum: false, time: 3.1) == .step(.next)
+              && scroll.update(x: -58, y: 0, control: true, began: false, momentum: false, time: 3.2) == .consume
+              && scroll.update(x: -64, y: 0, control: false, began: false, momentum: true, time: 3.4) == .consume
+              && scroll.update(x: 82, y: 0, control: true, began: true, momentum: false, time: 3.5) == .step(.previous),
+              "control scroll emits one step per gesture and suppresses its momentum")
+    }
+
     static func cursorLifecycle() {
         var calls: [String] = []
         var failHide = true, failDetach = true
@@ -109,20 +139,25 @@ extension Smoke {
             let token = sent.last!.sequence & 0xffffffff00000000
             sharing.receive(Frame(.accept, token))
         }
-        device.captureResult = .failed
+        device.allowCapture = false
         accept()
         check(sharing.phase == .local && !device.cursorCaptured && sent.last?.kind == .leave,
               "capture failure cancels the peer handoff")
-        device.captureResult = .waitingForFocus
+        device.allowCapture = true
         accept()
-        sharing.receive(Frame(.disarm, 0))
-        device.captureResult = .captured
-        check(!wait(0.1) { device.cursorCaptured } && device.captures == 0, "late focus cannot steal cursor after disarm")
-        sharing.receive(Frame(.arm, 0))
-        device.captureResult = .waitingForFocus
-        accept()
-        device.captureResult = .captured
-        check(wait(1) { sharing.phase == .controlling && device.cursorCaptured }, "delayed foreground capture")
+        check(sharing.phase == .controlling && device.cursorCaptured && device.swipe == nil,
+              "handoff does not wait for an application activation callback")
+        check(device.bounds.contains(device.cursor) && device.cursor.x < 0 && device.cursor.y < 0,
+              "cursor stays inside selected negative-coordinate display")
+        let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                             wheel1: 0, wheel2: 86, wheel3: 0)!
+        scroll.flags = .maskControl
+        scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        let beforeScroll = sent.count
+        check(device.handler?(.scrollWheel, scroll) == true && sent.count == beforeScroll + 2
+              && sent.suffix(2).allSatisfy { $0.kind == .key && InputWord(raw: $0.sequence).flags.contains(.maskControl) }
+              && sent.suffix(2).map { InputWord(raw: $0.sequence).b } == [1, 0],
+              "continuous control scroll becomes a balanced remote shortcut")
         check(device.physical(.mouseMoved, x: 17, y: 5) && wait(1) { sent.last?.kind == .move }
               && InputWord(raw: sent.last!.sequence).a == 17 && device.cursorCaptured,
               "relative motion forwarded while local cursor remains captured")
@@ -131,10 +166,10 @@ extension Smoke {
               "tap timeout restores selected external display cursor")
         sharing.enable()
         accept()
-        device.focused = false
-        check(wait(1) { sharing.phase == .local } && device.captures == device.releases && sent.last?.kind == .leave,
-              "losing foreground returns control without another input event")
-        device.focused = true
+        check(!wait(0.35) { sharing.phase != .controlling }, "controller stays active without foreground focus")
+        device.cursorCaptured = false
+        check(wait(1) { sharing.phase == .local } && sent.last?.kind == .leave,
+              "losing the pointer anchor still returns control")
         accept()
         device.displays.removeAll()
         sharing.refreshDisplays()
@@ -146,6 +181,7 @@ extension Smoke {
         let keyboard = TestInput(CGRect(x: 0, y: 0, width: 1440, height: 900))
         let desktop = TestInput(CGRect(x: 0, y: 0, width: 2560, height: 1440))
         let controller = Sharing(device: keyboard), receiver = Sharing(device: desktop)
+        controller.relayTrackpad = true
         let host = Probe(sharing: controller), peer = Probe(sharing: receiver)
         defer { host.stop(); peer.stop() }
         host.start(.listen, invitation: invitation, p2p: false)
@@ -171,6 +207,16 @@ extension Smoke {
         check(keyboard.cursorCaptured && !desktop.cursorCaptured && desktop.captures == 0,
               "only the controller captures its pointer")
         check(desktop.cursor.x == 3 && abs(desktop.cursor.y - 720) < 2, "entry point mapped between display sizes")
+        let gesture = keyboard.swipe
+        check(gesture != nil && desktop.swipe == nil, "only the confirmed controller installs a gesture handler")
+        gesture?(.next)
+        gesture?(.previous)
+        check(wait(2) { desktop.posted.count == 4 }
+              && desktop.posted.map { $0.type } == [.keyDown, .keyUp, .keyDown, .keyUp]
+              && desktop.posted.map { $0.getIntegerValueField(.keyboardEventKeycode) } == [124, 124, 123, 123]
+              && desktop.posted.allSatisfy { $0.flags.contains(.maskControl) } && keyboard.posted.isEmpty,
+              "horizontal gestures switch desktops on the receiver only")
+        desktop.posted.removeAll()
         let consumed = keyboard.physical(.leftMouseDown)
         keyboard.physical(.leftMouseDragged, x: 81, y: 7)
         keyboard.physical(.leftMouseUp)
@@ -183,9 +229,15 @@ extension Smoke {
         check(desktop.posted[1].location.x == 84 && desktop.posted[4].flags.contains(.maskShift), "drag coordinates and modifier flags")
         keyboard.physical(.mouseMoved, x: -100)
         check(wait(2) { controller.phase == .local && receiver.phase == .local }, "shared edge returns control")
+        let postedBefore = desktop.posted.count
+        gesture?(.next)
+        check(keyboard.swipe == nil && !wait(0.12) { desktop.posted.count != postedBefore },
+              "late swipe after return does not change desktop")
         check(keyboard.cursor.x == 1436 && !keyboard.cursorCaptured && !keyboard.physical(.keyDown, key: 8), "local cursor restored and typing passes through")
 
         enter()
+        gesture?(.previous)
+        check(!wait(0.1) { desktop.posted.count != postedBefore }, "obsolete gesture cannot control a new handoff")
         keyboard.physical(.leftMouseDown)
         keyboard.physical(.keyDown, key: 12)
         check(keyboard.physical(.keyDown, key: 53, flags: [.maskControl, .maskAlternate]), "emergency shortcut intercepted")

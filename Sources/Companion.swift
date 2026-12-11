@@ -90,6 +90,7 @@ final class Companion: ObservableObject {
         acOnly = preferences.bool(forKey: "acOnly")
         do { pair = try store.load() } catch { self.error = "无法读取钥匙串 · " + error.localizedDescription }
         sharing.delayMS = preferences.integer(forKey: "delay")
+        sharing.relayTrackpad = preferences.bool(forKey: "relayTrackpad")
         sharing.escapeKey = Int64(preferences.integer(forKey: "escape"))
         sharing.escapeModifiers = Shortcut.modifiers[preferences.integer(forKey: "modifiers")] ?? [.maskControl, .maskAlternate]
         sharing.edge = Edge(rawValue: UInt8(clamping: preferences.integer(forKey: "direction"))) ?? .right

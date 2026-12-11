@@ -46,7 +46,8 @@ final class Sharing: ObservableObject {
     private var fraction: UInt16 = 32768
     private var retryAfter = 0.0
     private var requestTime = 0.0
-    private var awaitingCursor = false
+    @Published var relayTrackpad = false
+    private var desktopScroll = DesktopScroll()
     private var watchdog: Timer?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var motion: DispatchWorkItem?
@@ -115,9 +116,8 @@ final class Sharing: ObservableObject {
             leave()
             message = "本机指针控制已中断，已切回本机。"
         } else if phase == .requesting && ProcessInfo.processInfo.systemUptime - requestTime > 1.5 {
-            let waitingForFocus = awaitingCursor
             leave()
-            message = waitingForFocus ? "无法取得本机指针控制，请打开 MacLink 后重试。" : "对端未及时确认跨屏"
+            message = "对端未及时确认跨屏"
         }
     }
 
@@ -140,7 +140,7 @@ final class Sharing: ObservableObject {
     private func resetControl() {
         cancelEdge()
         let previous = phase
-        awaitingCursor = false
+        desktopScroll = DesktopScroll()
         motion?.cancel()
         motion = nil
         dx = 0; dy = 0
@@ -185,9 +185,20 @@ final class Sharing: ObservableObject {
             send?(Frame(.accept, token))
         case .accept:
             guard controller, phase == .requesting, armed, peerArmed,
-                  frame.sequence == token, !awaitingCursor else { return }
-            awaitingCursor = true
-            finishHandoff(frame.sequence)
+                  frame.sequence == token, let port = activePort else { return }
+            guard inputSafe, !device.keysHeld else { leave(); return }
+            let expected = token
+            let step: (DesktopStep) -> Void = { [weak self] direction in
+                guard let self = self, self.token == expected, self.relayTrackpad else { return }
+                self.switchDesktop(direction)
+            }
+            guard device.captureCursor(on: port.monitor.bounds, onStep: relayTrackpad ? step : nil) else {
+                leave()
+                message = "无法固定本机指针，已取消跨屏。请检查本机权限。"
+                return
+            }
+            phase = .controlling
+            message = ""
         case .leave:
             guard phase != .local, token == (frame.sequence & 0xffffffff00000000) else { return }
             fraction = UInt16(truncatingIfNeeded: frame.sequence)
@@ -207,24 +218,13 @@ final class Sharing: ObservableObject {
         }
     }
 
-    // Activation can take another run-loop turn. A late retry must never capture
-    // the mouse after the peer cancelled, the user returned, or a new session began.
-    private func finishHandoff(_ expected: UInt64) {
-        guard phase == .requesting, awaitingCursor, token == expected else { return }
-        guard inputSafe, !device.keysHeld else { leave(); return }
-        switch device.captureCursor() {
-        case .waitingForFocus:
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak self] in
-                self?.finishHandoff(expected)
-            }
-        case .failed:
-            leave()
-            message = "无法隐藏或固定本机指针，已取消跨屏。请打开 MacLink 后重试。"
-        case .captured:
-            awaitingCursor = false
-            phase = .controlling
-            message = ""
-        }
+    private func switchDesktop(_ step: DesktopStep) {
+        guard controller, phase == .controlling, connected, armed, peerArmed,
+              device.cursorCaptured, inputSafe else { return }
+        // Reuse normal key frames, including their disconnect cleanup. Never
+        // post the shortcut to the controller or inject a local modifier release.
+        forward(.key, InputWord.make(step.rawValue, 1, flags: .maskControl))
+        forward(.key, InputWord.make(step.rawValue, 0, flags: .maskControl))
     }
 
     // True consumes a physical event. Local control continues during the enter/accept handshake.
@@ -290,6 +290,19 @@ final class Sharing: ObservableObject {
             }
         case .scrollWheel:
             let pixel = e.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+            if pixel, let scroll = NSEvent(cgEvent: e), scroll.type == .scrollWheel {
+                let flags = e.flags.intersection([.maskControl, .maskAlternate, .maskCommand, .maskShift])
+                let action = desktopScroll.update(
+                    x: scroll.scrollingDeltaX * (scroll.isDirectionInvertedFromDevice ? 1 : -1),
+                    y: scroll.scrollingDeltaY, control: flags == .maskControl,
+                    began: scroll.phase.contains(.began), momentum: !scroll.momentumPhase.isEmpty,
+                    time: ProcessInfo.processInfo.systemUptime)
+                switch action {
+                case .step(let direction): switchDesktop(direction); return true
+                case .consume: return true
+                case .pass: break
+                }
+            }
             forward(.scroll, InputWord.make(e.getIntegerValueField(pixel ? .scrollWheelEventPointDeltaAxis1 : .scrollWheelEventDeltaAxis1),
                 e.getIntegerValueField(pixel ? .scrollWheelEventPointDeltaAxis2 : .scrollWheelEventDeltaAxis2), flags: e.flags, detail: pixel ? 1 : 0))
         case .keyDown, .keyUp, .flagsChanged:
