@@ -24,12 +24,15 @@ final class Probe: ObservableObject {
     private var attempts = 0
     private var failures = 0
     private var retry: DispatchWorkItem?
+    private var automaticAttempt = false
+    private var autoConnectObservation: AnyCancellable?
     private var discoveryTimeout: DispatchWorkItem?
     private let clock = DateFormatter()
 
     init(sharing: Sharing = Sharing()) {
         self.sharing = sharing
         clock.dateFormat = "HH:mm:ss"
+        sharing.note = { [weak self] message in self?.note(message) }
     }
 
     func note(_ message: String) {
@@ -42,14 +45,16 @@ final class Probe: ObservableObject {
         note(message)
     }
 
-    func start(_ role: Role, invitation: Invitation, p2p: Bool) {
+    func start(_ role: Role, invitation: Invitation, p2p: Bool, automatic: Bool = false) {
+        guard !automatic || companion?.autoConnect == true else { return }
         failures = 0
         log = []
-        begin(role, invitation: invitation, p2p: p2p)
+        begin(role, invitation: invitation, p2p: p2p, automatic: automatic)
     }
 
-    private func begin(_ role: Role, invitation: Invitation, p2p: Bool) {
+    private func begin(_ role: Role, invitation: Invitation, p2p: Bool, automatic: Bool) {
         stop()
+        automaticAttempt = automatic
         self.role = role
         self.p2p = p2p
         self.invitation = invitation
@@ -141,7 +146,7 @@ final class Probe: ObservableObject {
                 self.samples.append(value)
                 if self.samples.count > 120 { self.samples.removeFirst() }
                 self.count += 1
-                if self.count == 1 || self.count % 10 == 0 {
+                if self.count == 1 || self.count % 10 == 0 || value >= 500 {
                     self.note(String(format: "收到应答 #%d · RTT %.2f ms", self.count, value))
                 }
             }, route: { [weak self] value in
@@ -156,13 +161,16 @@ final class Probe: ObservableObject {
                 self.resetMetrics()
                 self.note("会话结束 · " + reason)
                 if let companion = self.companion, let pair = companion.pair {
-                    if !companion.autoConnect && hadTrust {
-                        self.stop()
-                        self.update("连接中断 · 自动重连已关闭")
+                    // Keep this state through key rotation, rediscovery and failed
+                    // handshakes. Only verification ends an automatic attempt.
+                    if hadTrust { self.automaticAttempt = true }
+                    if self.automaticAttempt && !companion.autoConnect {
+                        self.cancelAutomaticAttempt()
                         return
                     }
                     if self.invitation?.key != pair.secret {
-                        self.begin(self.role, invitation: Invitation(key: pair.secret), p2p: self.p2p)
+                        self.begin(self.role, invitation: Invitation(key: pair.secret), p2p: self.p2p,
+                                   automatic: self.automaticAttempt)
                         return
                     }
                 }
@@ -240,6 +248,7 @@ final class Probe: ObservableObject {
             return
         }
         running = true
+        automaticAttempt = true
         update("网络服务中断 · 正在自动重试 · " + reason)
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, self.running else { return }
@@ -248,7 +257,7 @@ final class Probe: ObservableObject {
                 self.stop()
                 return
             }
-            self.begin(self.role, invitation: Invitation(key: pair.secret), p2p: self.p2p)
+            self.begin(self.role, invitation: Invitation(key: pair.secret), p2p: self.p2p, automatic: true)
         }
         retry = work
         DispatchQueue.main.asyncAfter(deadline: .now() + nextRetryDelay(), execute: work)
@@ -256,14 +265,25 @@ final class Probe: ObservableObject {
 
     func configure(_ companion: Companion) {
         self.companion = companion
+        autoConnectObservation = companion.$autoConnect.dropFirst().sink { [weak self] enabled in
+            if !enabled { self?.cancelAutomaticAttempt() }
+        }
         companion.abort = { [weak self] reason in self?.stop(); self?.update(reason) }
         companion.onVerified = { [weak self] in
+            self?.automaticAttempt = false
             self?.failures = 0
             self?.update("已连接 · 已验证身份")
         }
     }
 
+    private func cancelAutomaticAttempt() {
+        guard automaticAttempt else { return }
+        stop()
+        update("自动连接已关闭 · 可手动开始连接")
+    }
+
     func stop() {
+        automaticAttempt = false
         companion?.end()
         invitation = nil
         sharing.disconnect()

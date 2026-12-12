@@ -20,14 +20,17 @@ enum Smoke {
         permissions()
         savedSharingChoices()
         desktopGestures()
+        systemDesktopSwipes()
         cursorLifecycle()
+        safetyTransitions()
+        clipboardOrdering()
         let invite = Invitation(Invitation.generate())!
         check(Invitation("wrong") == nil, "invalid invitation rejected")
         let frame = Frame(.ping, 0x123456789abcdef0)
         check(Frame(frame.data)?.sequence == frame.sequence && Frame(Data([1, 1])) == nil, "v3 framing")
         screens()
         try loopback(invite)
-        if CommandLine.arguments.contains("--bonjour") { bonjour(invite); sharing(invite); pairing() }
+        if CommandLine.arguments.contains("--bonjour") { bonjour(invite); sharing(invite); pairing(); reconnectChoices() }
     }
 
     static func permissions() {

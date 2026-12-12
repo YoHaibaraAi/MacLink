@@ -6,8 +6,8 @@
 <key>CFBundleName</key><string>MacLink</string>
 <key>CFBundleExecutable</key><string>MacLink</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.0.5</string>
-<key>CFBundleVersion</key><string>9</string>
+<key>CFBundleShortVersionString</key><string>1.0.11</string>
+<key>CFBundleVersion</key><string>15</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSLocalNetworkUsageDescription</key><string>发现已配对的 Mac，建立加密连接以共享键盘和鼠标。</string>
 <key>NSInputMonitoringUsageDescription</key><string>启用共享后识别跨屏键鼠动作和紧急切回快捷键。</string>

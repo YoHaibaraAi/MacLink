@@ -1,7 +1,25 @@
 import AppKit
 
 enum DesktopStep: Int64 {
-    case previous = 123, next = 124
+    case previous = 123, next = 124, missionControl = 126, appWindows = 125
+
+    var title: String {
+        switch self {
+        case .previous: return "左侧桌面"
+        case .next: return "右侧桌面"
+        case .missionControl: return "调度中心"
+        case .appWindows: return "应用窗口"
+        }
+    }
+
+    var hotkeyID: String {
+        switch self {
+        case .previous: return "79"
+        case .next: return "81"
+        case .missionControl: return "32"
+        case .appWindows: return "33"
+        }
+    }
 }
 
 // Compare the centroid only while the same number of fingers is touching.
@@ -24,7 +42,10 @@ struct DesktopSwipe {
             return nil
         }
         let dx = center.x - start.x, dy = center.y - start.y
-        if abs(dy) > 0.12 && abs(dy) > abs(dx) { finished = true }
+        if abs(dy) >= 0.12 && abs(dy) > abs(dx) * 1.6 {
+            finished = true
+            return dy > 0 ? .missionControl : .appWindows
+        }
         guard !finished, abs(dx) >= 0.12, abs(dx) > abs(dy) * 1.6 else { return nil }
         finished = true
         return dx < 0 ? .next : .previous
@@ -61,7 +82,9 @@ struct DesktopScroll {
 // not make the dashboard key and is removed on every return to local control.
 final class PointerSurface: NSView {
     private var swipe = DesktopSwipe()
-    private var onStep: ((DesktopStep) -> Void)?
+    private var onStep: ((DesktopStep, Double, Double) -> Void)?
+    private var firstTouch: Double?
+    private var candidate: DesktopStep?
     private let blank = NSCursor(image: NSImage(size: NSSize(width: 16, height: 16), flipped: false) { _ in true },
                                  hotSpot: .zero)
 
@@ -69,7 +92,7 @@ final class PointerSurface: NSView {
         CGPoint(x: bounds.midX.rounded(), y: (bounds.minY + min(76, bounds.height / 2)).rounded())
     }
 
-    static func show(at anchor: CGPoint, onStep: ((DesktopStep) -> Void)?) -> NSPanel {
+    static func show(at anchor: CGPoint, onStep: ((DesktopStep, Double, Double) -> Void)?) -> NSPanel {
         let width: CGFloat = 224, height: CGFloat = 32
         let frame = NSRect(x: anchor.x - width / 2,
                            y: CGDisplayBounds(CGMainDisplayID()).height - anchor.y - height / 2,
@@ -106,10 +129,20 @@ final class PointerSurface: NSView {
         guard let onStep = onStep else { return }
         let points = event.touches(matching: .touching, in: self)
             .filter { $0.type == .indirect && !$0.isResting }.map { $0.normalizedPosition }
-        if let direction = swipe.update(points) { onStep(direction) }
+        if firstTouch == nil && !points.isEmpty { firstTouch = event.timestamp }
+        if let direction = swipe.update(points) { candidate = direction }
+        if points.isEmpty {
+            if let from = firstTouch, let direction = candidate { onStep(direction, from, event.timestamp) }
+            firstTouch = nil
+            candidate = nil
+        }
     }
     override func touchesBegan(with event: NSEvent) { touches(event) }
     override func touchesMoved(with event: NSEvent) { touches(event) }
     override func touchesEnded(with event: NSEvent) { touches(event) }
-    override func touchesCancelled(with event: NSEvent) { swipe = DesktopSwipe() }
+    override func touchesCancelled(with event: NSEvent) {
+        swipe = DesktopSwipe()
+        firstTouch = nil
+        candidate = nil
+    }
 }

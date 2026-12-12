@@ -47,6 +47,26 @@ struct ScreenPort {
     let edge: Edge
     let spans: [Range<CGFloat>]
 
+    // The landing display can be chosen before the pointer moves. Departures
+    // instead follow the pointer, including on offset or stacked displays.
+    static func exposed(_ screens: [Monitor], selected: String, edge: Edge) -> [ScreenPort] {
+        screens.compactMap { screen in
+            guard selected.isEmpty || screen.id == selected,
+                  let port = ScreenPort(screens, selected: screen.id, edge: edge),
+                  !port.spans.isEmpty else { return nil }
+            return port
+        }
+    }
+
+    static func at(_ point: CGPoint, in screens: [Monitor], selected: String, edge: Edge) -> ScreenPort? {
+        guard let screen = screens.first(where: { $0.bounds.contains(point) }),
+              selected.isEmpty || selected == screen.id,
+              edge.stillAt(point, in: screen.bounds),
+              let port = ScreenPort(screens, selected: screen.id, edge: edge),
+              port.usable(point) else { return nil }
+        return port
+    }
+
     init?(_ screens: [Monitor], selected: String, edge: Edge) {
         guard let chosen = screens.first(where: { $0.id == selected }) ??
                 screens.max(by: { edge.limit($0.bounds) < edge.limit($1.bounds) }) else { return nil }
@@ -74,8 +94,8 @@ struct ScreenPort {
         return monitor.bounds.contains(p) && spans.contains { $0.contains(value) }
     }
 
-    func entry(_ fraction: UInt16) -> CGPoint? {
-        var p = edge.entry(fraction, in: monitor.bounds)
+    func entry(_ fraction: UInt16, inset: CGFloat = 3) -> CGPoint? {
+        var p = edge.entry(fraction, in: monitor.bounds, inset: inset)
         let value = edge.vertical ? p.y : p.x
         guard let best = spans.map({ min($0.upperBound - 1, max($0.lowerBound, value)) })
                 .min(by: { abs($0 - value) < abs($1 - value) }) else { return nil }

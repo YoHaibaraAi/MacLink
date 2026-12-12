@@ -44,14 +44,15 @@ enum Edge: UInt8, CaseIterable {
         return UInt16((min(1, max(0, value)) * 65535).rounded())
     }
 
-    func entry(_ fraction: UInt16, in b: CGRect) -> CGPoint {
+    func entry(_ fraction: UInt16, in b: CGRect, inset: CGFloat = 3) -> CGPoint {
         let t = CGFloat(fraction) / 65535
         let x = b.minX + t * (b.width - 1), y = b.minY + t * (b.height - 1)
+        let offset = min(inset, ((vertical ? b.width : b.height) - 1) / 2)
         switch self {
-        case .right: return CGPoint(x: b.maxX - 4, y: y)
-        case .left: return CGPoint(x: b.minX + 3, y: y)
-        case .top: return CGPoint(x: x, y: b.minY + 3)
-        case .bottom: return CGPoint(x: x, y: b.maxY - 4)
+        case .right: return CGPoint(x: b.maxX - 1 - offset, y: y)
+        case .left: return CGPoint(x: b.minX + offset, y: y)
+        case .top: return CGPoint(x: x, y: b.minY + offset)
+        case .bottom: return CGPoint(x: x, y: b.maxY - 1 - offset)
         }
     }
 }
@@ -73,7 +74,8 @@ struct InputWord {
 
 protocol InputDevice: AnyObject {
     var displays: [Monitor] { get }
-    var environmentOK: Bool { get }
+    // Kept independent of secure input so a locked session always takes precedence.
+    var sessionActive: Bool { get }
     var secureInput: Bool { get }
     var permitted: Bool { get }
     var keysHeld: Bool { get }
@@ -81,9 +83,32 @@ protocol InputDevice: AnyObject {
     func stop()
     func captureCursor(on bounds: CGRect, onStep: ((DesktopStep) -> Void)?) -> Bool
     var cursorCaptured: Bool { get }
+    func desktopBinding(_ action: DesktopStep) -> DesktopBinding?
+    var desktopGestureSource: String { get }
     func releaseCursor()
     func warp(_ p: CGPoint)
     func post(_ event: CGEvent)
+}
+
+extension InputDevice {
+    var desktopGestureSource: String { "触控板" }
+}
+
+// The receiver resolves its own Mission Control shortcuts. An explicitly
+// disabled or unusable binding must never turn into an ordinary arrow press.
+struct DesktopBinding {
+    let code: CGKeyCode
+    let flags: CGEventFlags
+    static func resolve(_ action: DesktopStep, in entries: [String: Any]) -> Self? {
+        guard let record = entries[action.hotkeyID] else {
+            return Self(code: CGKeyCode(action.rawValue), flags: [.maskControl, .maskNumericPad])
+        }
+        guard let record = record as? [String: Any], record["enabled"] as? Bool == true,
+              let value = record["value"] as? [String: Any], value["type"] as? String == "standard",
+              let args = value["parameters"] as? [NSNumber], args.count == 3,
+              (0..<128).contains(args[1].intValue) else { return nil }
+        return Self(code: CGKeyCode(args[1].intValue), flags: CGEventFlags(rawValue: args[2].uint64Value))
+    }
 }
 
 struct InputPermissions: Equatable {
@@ -171,14 +196,40 @@ final class LocalCursor {
     deinit { release() }
 }
 
+// Only the first few motion samples can include the jump to the local
+// parking position. Never discard an ordinary small or unrelated movement.
+struct ParkingJump {
+    private let dx: CGFloat
+    private let dy: CGFloat
+    private var remaining = 3
+
+    init(from: CGPoint, to: CGPoint) {
+        dx = to.x - from.x
+        dy = to.y - from.y
+    }
+
+    mutating func matches(x: Int64, y: Int64) -> Bool {
+        guard remaining > 0 else { return false }
+        remaining -= 1
+        let distance = max(abs(dx), abs(dy))
+        guard distance >= 96, abs(CGFloat(x) - dx) <= distance * 0.2,
+              abs(CGFloat(y) - dy) <= distance * 0.2 else { return false }
+        remaining = 0
+        return true
+    }
+}
+
 final class MacInput: InputDevice {
+    func desktopBinding(_ action: DesktopStep) -> DesktopBinding? {
+        let domain = UserDefaults.standard.persistentDomain(forName: "com.apple.symbolichotkeys")
+        return DesktopBinding.resolve(action, in: domain?["AppleSymbolicHotKeys"] as? [String: Any] ?? [:])
+    }
     static let marker: Int64 = 0x4D4C4E4B
     var displays: [Monitor] { Monitor.current() }
     var secureInput: Bool { IsSecureEventInputEnabled() }
     var permitted: Bool { Self.permitted }
-    var environmentOK: Bool {
-        guard !secureInput,
-              let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+    var sessionActive: Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
               session[kCGSessionOnConsoleKey as String] as? Bool == true,
               session["CGSSessionScreenIsLocked"] as? Bool != true,
               let front = NSWorkspace.shared.frontmostApplication,
@@ -197,6 +248,11 @@ final class MacInput: InputDevice {
     private var restoreAttempt: DispatchWorkItem?
     private var surface: NSPanel?
     private var anchor: CGPoint?
+    private var parkingJump: ParkingJump?
+    private var spaceSwipe = SpaceSwipe()
+    private var desktopStep: ((DesktopStep) -> Void)?
+    private var captureID = UUID()
+    private(set) var desktopGestureSource = "触控板"
     var cursorCaptured: Bool { anchor != nil }
 
     func captureCursor(on bounds: CGRect, onStep: ((DesktopStep) -> Void)?) -> Bool {
@@ -204,10 +260,22 @@ final class MacInput: InputDevice {
         restoreAttempt = nil
         guard anchor == nil, !bounds.isEmpty else { return false }
         let point = PointerSurface.anchor(in: bounds)
-        surface = PointerSurface.show(at: point, onStep: onStep)
+        let id = UUID()
+        captureID = id
+        desktopStep = onStep
+        spaceSwipe = SpaceSwipe()
+        let raw: (DesktopStep, Double, Double) -> Void = { [weak self] direction, from, to in
+            guard let self = self, self.captureID == id, self.anchor != nil else { return }
+            if case .step(let step) = self.spaceSwipe.raw(direction, from: from, to: to) {
+                self.desktopGestureSource = "触控板触点"
+                self.desktopStep?(step)
+            }
+        }
+        surface = PointerSurface.show(at: point, onStep: onStep == nil ? nil : raw)
         // Some macOS versions restrict Quartz disassociation to the active app.
         // Keep an independent, nonactivating anchor for all other cases.
         if NSApp.isActive { _ = cursor.capture() }
+        if let from = CGEvent(source: nil)?.location { parkingJump = ParkingJump(from: from, to: point) }
         guard CGWarpMouseCursorPosition(point) == .success else { releaseCursor(); return false }
         anchor = point
         return true
@@ -231,6 +299,10 @@ final class MacInput: InputDevice {
 
     func releaseCursor() {
         anchor = nil
+        captureID = UUID()
+        desktopStep = nil
+        spaceSwipe = SpaceSwipe()
+        parkingJump = nil
         surface?.orderOut(nil)
         surface = nil
         restorePointer(retries: 3)
@@ -238,15 +310,34 @@ final class MacInput: InputDevice {
 
     func start(_ handler: @escaping (CGEventType, CGEvent) -> Bool) -> String? {
         guard Self.permitted else { return "请在「本机权限」中申请缺少的权限，按系统提示重新打开 MacLink。" }
-        guard environmentOK else { return "请解锁 Mac，并离开密码输入框后再启用。" }
+        guard sessionActive, !secureInput else { return "请解锁 Mac，并离开密码输入框后再启用。" }
         let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
             .otherMouseDown, .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
             .keyDown, .keyUp, .flagsChanged, .scrollWheel]
-        let mask = types.reduce(UInt64(0)) { $0 | (UInt64(1) << $1.rawValue) }
+        let baseMask = types.reduce(UInt64(0)) { $0 | (UInt64(1) << $1.rawValue) }
+        let mask = baseMask | (SpaceSwipe.supportsDock ? SpaceSwipe.mask : 0)
         let callback: CGEventTapCallBack = { _, type, event, context in
             guard let context = context else { return Unmanaged.passUnretained(event) }
             let device = Unmanaged<MacInput>.fromOpaque(context).takeUnretainedValue()
             if event.getIntegerValueField(.eventSourceUserData) == MacInput.marker { return Unmanaged.passUnretained(event) }
+            if type.rawValue == SpaceSwipe.dock || type.rawValue == SpaceSwipe.gesture {
+                guard device.anchor != nil, let step = device.desktopStep, !device.secureInput,
+                      device.sessionActive else { return Unmanaged.passUnretained(event) }
+                switch device.spaceSwipe.handle(type, event, remote: true) {
+                case .pass: return Unmanaged.passUnretained(event)
+                case .consume: return nil
+                case .step(let direction):
+                    device.desktopGestureSource = "系统触控板手势"
+                    step(direction)
+                    return nil
+                }
+            }
+            if type == .mouseMoved, device.anchor != nil,
+               device.parkingJump?.matches(x: event.getIntegerValueField(.mouseEventDeltaX),
+                                           y: event.getIntegerValueField(.mouseEventDeltaY)) == true {
+                device.keepPointerParked(event)
+                return nil
+            }
             if device.handler?(type, event) == true {
                 switch type {
                 case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
@@ -257,8 +348,11 @@ final class MacInput: InputDevice {
             }
             return Unmanaged.passUnretained(event)
         }
-        guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                eventsOfInterest: mask, callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque()),
+        func makeTap(_ mask: CGEventMask) -> CFMachPort? {
+            CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                eventsOfInterest: mask, callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque())
+        }
+        guard let port = makeTap(mask) ?? (mask == baseMask ? nil : makeTap(baseMask)),
               let source = CFMachPortCreateRunLoopSource(nil, port, 0) else { return "无法启用键鼠事件监听，请检查权限并重启 MacLink。" }
         self.handler = handler
         tap = port
@@ -341,6 +435,62 @@ final class RemoteInput {
             device.post(e)
         default: break
         }
+    }
+
+    // Construct the whole sequence before posting it. Only the private event
+    // source's forwarded Control may be lifted, never a receiver's own key.
+    func perform(_ action: DesktopStep, controlScroll: Bool = false) -> DesktopDelivery {
+        guard let binding = device.desktopBinding(action) else { return .disabled }
+        guard buttons.isEmpty, !device.keysHeld else { return .busy }
+        let held = keys.keys.reduce(into: CGEventFlags()) { result, key in
+            switch key {
+            case 59, 62: result.insert(.maskControl)
+            case 56, 60: result.insert(.maskShift)
+            case 58, 61: result.insert(.maskAlternate)
+            case 54, 55: result.insert(.maskCommand)
+            default: break
+            }
+        }
+        guard keys.allSatisfy({ key, isModifier in
+            isModifier && [54,55,56,58,59,60,61,62].contains(key)
+        }) else { return .busy }
+        let suspendedControl: CGKeyCode?
+        if binding.flags.isSuperset(of: held) {
+            suspendedControl = nil
+        } else {
+            // Only the explicit Control + two-finger command may substitute a
+            // shortcut without Control. Preserve the side and logical key state
+            // so the real key-up and disconnect cleanup still release it.
+            guard controlScroll, action == .previous || action == .next,
+                  keys.count == 1, let key = keys.keys.first, key == 59 || key == 62 else { return .busy }
+            suspendedControl = key
+        }
+        let modifiers: [(CGEventFlags, CGKeyCode)] = [
+            (.maskControl, 59), (.maskShift, 56), (.maskAlternate, 58), (.maskCommand, 55)
+        ].filter { binding.flags.contains($0.0) && !held.contains($0.0) }
+        var events: [CGEvent] = [], flags: CGEventFlags = suspendedControl == nil ? held : []
+        func add(_ code: CGKeyCode, _ down: Bool, _ modifier: Bool, _ mods: CGEventFlags) -> Bool {
+            guard let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return false }
+            if modifier { e.type = .flagsChanged }
+            e.flags = mods
+            e.location = point
+            events.append(e)
+            return true
+        }
+        if let key = suspendedControl, !add(key, false, true, []) { return .failed }
+        for (mask, code) in modifiers {
+            flags.insert(mask)
+            guard add(code, true, true, flags) else { return .failed }
+        }
+        guard add(binding.code, true, false, binding.flags), add(binding.code, false, false, binding.flags)
+        else { return .failed }
+        for (mask, code) in modifiers.reversed() {
+            flags.remove(mask)
+            guard add(code, false, true, flags) else { return .failed }
+        }
+        if let key = suspendedControl, !add(key, true, true, .maskControl) { return .failed }
+        events.forEach(device.post)
+        return .posted
     }
 
     private func keyboard(_ code: CGKeyCode, down: Bool, modifier: Bool, flags: CGEventFlags, repeatKey: Bool = false) {

@@ -10,6 +10,7 @@ struct PeerProfile: Codable, Equatable {
     let allowsPower: Bool
     let standby: Bool
     let clipboard: Bool
+    let clipboardEpoch: UInt64?
 }
 
 private struct Hello: Codable {
@@ -37,8 +38,8 @@ final class Companion: ObservableObject {
     @Published var clipboard: Bool {
         didSet {
             preferences.set(clipboard, forKey: "clipboard")
-            clipboardActive = false
-            textSync.reset()
+            guard oldValue != clipboard else { return }
+            textSync.reset(rotate: true)
             publish()
         }
     }
@@ -61,7 +62,6 @@ final class Companion: ObservableObject {
     private var timeout: DispatchWorkItem?
     private var lastProfile: PeerProfile?
     private var lastPowerCommand = -Double.infinity
-    private var clipboardActive = false
     private var waitingForPermissions = false
     private var sessionActivity: NSObjectProtocol?
     private var screensOff = false
@@ -80,7 +80,8 @@ final class Companion: ObservableObject {
         self.textSync = textSync
         // Registered defaults never overwrite an explicit opt-out or an emergency pause.
         preferences.register(defaults: ["autoConnect": true, "autoShare": true, "resume": true,
-                                        "clipboard": true, "acOnly": true, "delay": 100, "escape": 53])
+                                        "clipboard": true, "relayTrackpad": true, "acOnly": true,
+                                        "delay": 100, "escape": 53])
         autoConnect = preferences.bool(forKey: "autoConnect")
         autoShare = preferences.bool(forKey: "autoShare")
         clipboard = preferences.bool(forKey: "clipboard")
@@ -91,33 +92,52 @@ final class Companion: ObservableObject {
         do { pair = try store.load() } catch { self.error = "无法读取钥匙串 · " + error.localizedDescription }
         sharing.delayMS = preferences.integer(forKey: "delay")
         sharing.relayTrackpad = preferences.bool(forKey: "relayTrackpad")
+        sharing.$relayTrackpad.dropFirst().sink { [weak self] enabled in
+            self?.preferences.set(enabled, forKey: "relayTrackpad")
+        }.store(in: &subscriptions)
         sharing.escapeKey = Int64(preferences.integer(forKey: "escape"))
         sharing.escapeModifiers = Shortcut.modifiers[preferences.integer(forKey: "modifiers")] ?? [.maskControl, .maskAlternate]
         sharing.edge = Edge(rawValue: UInt8(clamping: preferences.integer(forKey: "direction"))) ?? .right
-        if let id = preferences.string(forKey: "display"), sharing.displays.contains(where: { $0.id == id }) {
-            sharing.selectedDisplay = id
+        if let id = preferences.string(forKey: "display"), !id.isEmpty {
+            if sharing.displays.contains(where: { $0.id == id }) { sharing.selectedDisplay = id }
+            else { requireManualResume() }
         }
-        sharing.onPause = { [weak self] in self?.preferences.set(false, forKey: "resume") }
+        sharing.onPause = { [weak self] in self?.requireManualResume() }
+        sharing.beforeHandoff = { [weak self] in self?.syncClipboard() }
+        sharing.canRecover = { [weak self] in
+            guard let self = self else { return false }
+            return self.shouldResume
+        }
         sharing.wakeOnEdge = { [weak self] in
             guard let self = self, self.autoWake, self.profile?.allowsPower == true,
                   self.profile?.displayState == "屏幕已关闭" else { return false }
             self.powerCommand(wake: true)
             return true
         }
-        sharing.$armed.dropFirst().sink { [weak self] armed in
+        sharing.$armed.removeDuplicates().dropFirst().sink { [weak self] armed in
             guard let self = self else { return }
-            self.clipboardActive = false
+            self.textSync.reset(rotate: true)
             if armed {
+                self.rememberDisplays()
+                self.publish()
                 self.waitingForPermissions = false
                 self.preferences.set(true, forKey: "resume")
             }
         }.store(in: &subscriptions)
-        sharing.$peerArmed.removeDuplicates().sink { [weak self] _ in
-            self?.clipboardActive = false
+        sharing.$peerArmed.removeDuplicates().dropFirst().sink { [weak self] _ in
+            self?.textSync.reset()
         }.store(in: &subscriptions)
         sharing.$selectedDisplay.sink { [weak self] id in self?.preferences.set(id, forKey: "display") }.store(in: &subscriptions)
         sharing.$edge.sink { [weak self] edge in self?.preferences.set(Int(edge.rawValue), forKey: "direction") }.store(in: &subscriptions)
         let notifications = NSWorkspace.shared.notificationCenter
+        // The input tap and its observers go away on disconnect. Keep the
+        // independent safety latch alive until the next manual enable.
+        for event in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.willSleepNotification,
+                      NSWorkspace.screensDidSleepNotification] {
+            notifications.publisher(for: event).sink { [weak self] _ in
+                self?.requireManualResume()
+            }.store(in: &subscriptions)
+        }
         notifications.publisher(for: NSWorkspace.screensDidSleepNotification).sink { [weak self] _ in
             self?.screensOff = true
             self?.refreshPower()
@@ -133,10 +153,12 @@ final class Companion: ObservableObject {
     func runServices() {
         guard timer == nil else { return }
         refreshPower()
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             self.tick += 1
-            if self.tick % 2 == 0 { self.refreshPower() }
+            if self.tick % 7 == 0 { self.refreshPower() }
+            if self.pair != nil && !self.verified && self.preferences.bool(forKey: "resume")
+                && !self.sharing.sessionActive { self.requireManualResume() }
             self.syncClipboard()
         }
         self.timer = timer
@@ -182,7 +204,7 @@ final class Companion: ObservableObject {
         otherSaved = false
         code = ""
         peerName = ""
-        clipboardActive = false
+        textSync.reset(newSession: true, rotate: true)
         power.releaseActivity()
     }
 
@@ -238,13 +260,43 @@ final class Companion: ObservableObject {
                                                                reason: "MacLink 已配对设备通信与心跳")
         verified = true
         sharing.connect(controller: controller) { [weak session] in session?.send($0) }
+        sharing.refreshDisplays()
+        if layoutChanged {
+            requireManualResume()
+            sharing.disable("离线期间屏幕布局已变化，请确认显示器后手动开启键鼠共享。")
+        } else if !sharing.sessionActive {
+            requireManualResume()
+        }
         publish()
         onVerified?()
         enableIfRequested()
     }
 
+    private func requireManualResume() {
+        guard pair != nil else { return }
+        waitingForPermissions = false
+        preferences.set(false, forKey: "resume")
+    }
+
+    private var layoutChanged: Bool {
+        guard let raw = preferences.data(forKey: "approvedDisplays"),
+              let saved = try? JSONDecoder().decode([Monitor].self, from: raw) else { return false }
+        let current = sharing.displays
+        return saved.count != current.count || !saved.allSatisfy { current.contains($0) }
+    }
+
+    private func rememberDisplays() {
+        if let data = try? JSONEncoder().encode(sharing.displays) {
+            preferences.set(data, forKey: "approvedDisplays")
+        }
+    }
+
+    private var shouldResume: Bool {
+        verified && pair != nil && autoShare && preferences.bool(forKey: "resume")
+    }
+
     private func enableIfRequested() {
-        guard verified, pair != nil, autoShare, preferences.bool(forKey: "resume"), !sharing.armed else { return }
+        guard shouldResume, !sharing.requested else { return }
         waitingForPermissions = !sharing.hasInputPermissions
         sharing.enable()
     }
@@ -263,6 +315,7 @@ final class Companion: ObservableObject {
             try store.delete()
             pair = nil
             preferences.set(false, forKey: "resume")
+            preferences.removeObject(forKey: "approvedDisplays")
             allowPower = false
             abort?("已撤销信任")
         } catch { abort?("删除钥匙串记录失败 · " + error.localizedDescription) }
@@ -271,17 +324,20 @@ final class Companion: ObservableObject {
     func packet(_ kind: Frame.Kind, _ data: Data) {
         if kind == .hello { hello(data); return }
         guard verified else { return }
-        if kind == .selectDisplay, !controller, !sharing.armed,
+        if kind == .selectDisplay, !controller, !sharing.requested,
            let id = String(data: data, encoding: .utf8), id == "auto" || sharing.displays.contains(where: { $0.id == id }) {
             sharing.selectedDisplay = id == "auto" ? "" : id
             publish()
-        } else if kind == .clipboard {
-            if canSync { textSync.write(data) }
+        } else if kind == .clipboard || kind == .clipboardUpdate {
+            guard canSync, (kind == .clipboardUpdate) == (profile?.clipboardEpoch != nil) else { return }
+            if textSync.receive(data, versioned: kind == .clipboardUpdate, controller: controller) {
+                syncClipboard()
+            }
         } else if kind == .profile, let info = try? JSONDecoder().decode(PeerProfile.self, from: data),
                   info.monitors.count <= 32, info.monitors.allSatisfy({ $0.valid }),
                   Set(info.monitors.map(\.id)).count == info.monitors.count,
                   let direction = Edge(rawValue: info.direction) {
-            if profile?.clipboard != info.clipboard { clipboardActive = false }
+            if profile?.clipboard != info.clipboard { textSync.reset() }
             profile = info
             if !controller && sharing.edge != direction {
                 if sharing.phase != .local { sharing.disable("对端布局变更") }
@@ -330,9 +386,12 @@ final class Companion: ObservableObject {
         verified && clipboard && profile?.clipboard == true && sharing.armed && sharing.peerArmed && sharing.inputSafe
     }
     func syncClipboard() {
-        guard canSync else { clipboardActive = false; return }
-        if !clipboardActive { textSync.reset(); clipboardActive = true; return }
-        if let data = textSync.read() { session?.sendPacket(.clipboard, data) }
+        guard verified, clipboard, sharing.armed, sharing.peerArmed, textSync.changed, canSync else { return }
+        let active = controller ? sharing.phase != .controlling : sharing.phase == .receiving
+        if let (kind, data) = textSync.outgoing(peerEpoch: profile?.clipboardEpoch,
+                                               controller: controller, active: active) {
+            session?.sendPacket(kind, data)
+        }
     }
 
     private func refreshPower() {
@@ -349,7 +408,7 @@ final class Companion: ObservableObject {
     func publish() {
         guard verified else { return }
         let current = PeerProfile(monitors: sharing.displays, selection: sharing.selectedDisplay, direction: sharing.edge.rawValue,
-                                displayState: localDisplay, allowsPower: allowPower, standby: holding, clipboard: clipboard)
+                                displayState: localDisplay, allowsPower: allowPower, standby: holding, clipboard: clipboard, clipboardEpoch: textSync.epoch)
         guard current != lastProfile, let data = try? JSONEncoder().encode(current) else { return }
         lastProfile = current
         session?.sendPacket(.profile, data)

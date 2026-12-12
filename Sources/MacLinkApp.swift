@@ -47,7 +47,7 @@ final class Desktop: ObservableObject {
         }.store(in: &observers)
         companion.$code.sink { [weak self] code in if !code.isEmpty { self?.page = .devices } }.store(in: &observers)
         companion.runServices()
-        if companion.pair != nil && companion.autoConnect { connect() }
+        if companion.pair != nil && companion.autoConnect { connect(automatic: true) }
     }
 
     var key: Invitation? {
@@ -55,18 +55,19 @@ final class Desktop: ObservableObject {
         return Invitation(role == .listen ? invitation : typedKey)
     }
 
-    func connect() {
+    func connect(automatic: Bool = false) {
         NSApp.keyWindow?.makeFirstResponder(nil)
-        if let key = key { probe.start(role, invitation: key, p2p: p2p) }
+        if let key = key { probe.start(role, invitation: key, p2p: p2p, automatic: automatic) }
     }
 
     func toggleSharing() {
         NSApp.keyWindow?.makeFirstResponder(nil)
-        if sharing.armed { sharing.disable() } else { sharing.enable() }
+        if sharing.requested { sharing.disable() } else { sharing.enable() }
     }
 
     var controlStatus: String {
         if !companion.verified { return probe.status }
+        if sharing.recovering { return "键鼠共享暂时中断 · 等待安全恢复" }
         if !sharing.armed { return "本机共享已暂停" }
         if !sharing.peerArmed { return "等待对端启用共享" }
         switch sharing.phase {
@@ -142,8 +143,9 @@ final class MacLinkApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let name = desktop.companion.pair?.name { add(name, nil) }
         menu.addItem(.separator())
         add("打开控制中心", #selector(home))
-        add(desktop.sharing.armed ? "暂停共享" : "启用键鼠共享", #selector(toggle), enabled: desktop.companion.verified)
-        add("立即切回本机  ⌃⌥Esc", #selector(emergency), enabled: desktop.sharing.armed)
+        add(desktop.sharing.recovering ? "取消自动恢复" : (desktop.sharing.armed ? "暂停共享" : "启用键鼠共享"),
+            #selector(toggle), enabled: desktop.companion.verified)
+        add("立即切回本机  ⌃⌥Esc", #selector(emergency), enabled: desktop.sharing.requested)
         add("电源与唤醒", #selector(energy))
         menu.addItem(.separator())
         add("退出 MacLink", #selector(quit))

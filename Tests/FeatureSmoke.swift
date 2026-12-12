@@ -24,6 +24,15 @@ extension Smoke {
         let saved = Companion(sharing: sharing, store: store, preferences: defaults, textSync: TextSync(board: board))
         check(!saved.autoShare && !saved.clipboard && !defaults.bool(forKey: "resume"),
               "existing opt-outs and paused state override new defaults")
+        check(saved.sharing.relayTrackpad && defaults.persistentDomain(forName: name)?["relayTrackpad"] == nil,
+              "upgrade enables swipes without writing an explicit choice")
+        saved.sharing.relayTrackpad = false
+        let reopened = Companion(sharing: Sharing(device: device), store: store, preferences: defaults,
+                                 textSync: TextSync(board: board))
+        check(!reopened.sharing.relayTrackpad, "explicit swipe opt-out survives relaunch")
+        reopened.sharing.relayTrackpad = true
+        check(defaults.persistentDomain(forName: name)?["relayTrackpad"] as? Bool == true,
+              "re-enabling swipes saves the choice")
     }
 
     static func screens() {
@@ -34,6 +43,10 @@ extension Smoke {
         check(auto.monitor == external && auto.spans.count == 1, "right edge automatically uses farthest external display")
         let manual = ScreenPort(layout, selected: main.id, edge: .right)!
         check(!manual.usable(CGPoint(x: 1439, y: 500)) && manual.usable(CGPoint(x: 1439, y: 895)), "shared seam blocked and exposed segment usable")
+        check(ScreenPort.at(CGPoint(x: 1439, y: 500), in: layout, selected: "", edge: .right) == nil
+              && ScreenPort.at(CGPoint(x: 1439, y: 895), in: layout, selected: "", edge: .right)?.monitor == main,
+              "auto mode respects partial seams and exposed ends")
+        stackedDisplays(main)
         check(manual.entry(20000)!.y >= 880, "return projects to available edge")
         check(layout.move(from: CGPoint(x: 1430, y: 250), dx: 40, dy: 0) == CGPoint(x: 1470, y: 250), "remote cursor traverses attached monitor")
         check(layout.move(from: CGPoint(x: 1430, y: 898), dx: 40, dy: 0).x == 1439, "cursor cannot jump across desktop gaps")
@@ -43,10 +56,70 @@ extension Smoke {
         sharing.selectedDisplay = external.id
         sharing.connect(controller: true) { _ in }
         sharing.enable()
+        device.displays = [external, main]
+        sharing.refreshDisplays()
+        check(sharing.armed && sharing.selectedDisplay == external.id, "enumeration order alone does not interrupt sharing")
         device.displays = [main]
         sharing.refreshDisplays()
-        check(!sharing.armed && sharing.selectedDisplay.isEmpty && sharing.localPort?.monitor == main, "unplug disarms and falls back to automatic selection")
+        check(!sharing.armed && sharing.selectedDisplay.isEmpty && sharing.displays == [main], "unplug disarms and falls back to automatic selection")
         sharing.disconnect()
+    }
+
+    static func stackedDisplays(_ main: Monitor) {
+        let upper = Monitor(id: "upper", name: "Upper", bounds: CGRect(x: -288, y: -1080, width: 1920, height: 1080), scale: 1)
+        let screens = [main, upper]
+        let lowerEdge = CGPoint(x: 1439, y: 450), upperEdge = CGPoint(x: 1631, y: -540)
+        check(ScreenPort.exposed(screens, selected: "", edge: .right).map { $0.monitor } == screens,
+              "both stacked right edges are visible in automatic mode")
+        check(ScreenPort.at(lowerEdge, in: screens, selected: upper.id, edge: .right) == nil
+              && ScreenPort.at(upperEdge, in: screens, selected: upper.id, edge: .right)?.monitor == upper,
+              "explicit display selection still limits the entry edge")
+        check(ScreenPort.at(CGPoint(x: 720, y: 0), in: screens, selected: "", edge: .top) == nil
+              && ScreenPort.at(CGPoint(x: 720, y: -1), in: screens, selected: "", edge: .bottom) == nil,
+              "the vertical seam stays local in either direction")
+        let a = TestInput(main.bounds), b = TestInput(main.bounds)
+        a.displays = screens
+        b.displays = screens
+        let host = Sharing(device: a), peer = Sharing(device: b)
+        var log: [String] = []
+        host.note = { log.append($0) }
+        host.connect(controller: true) { [weak peer] frame in peer?.receive(frame) }
+        peer.connect(controller: false) { [weak host] frame in host?.receive(frame) }
+        defer { host.disconnect(); peer.disconnect() }
+        host.enable()
+        host.switchToPeer()
+        check(host.phase == .local && !a.cursorCaptured, "button cannot bypass peer consent")
+        peer.enable()
+        host.delayMS = 100
+        for (point, screen) in [(lowerEdge, main), (upperEdge, upper)] {
+            check(wait(2) {
+                if host.phase == .local { a.physical(.mouseMoved, point: point, x: 6) }
+                return host.phase == .controlling && peer.phase == .receiving
+            } && screen.bounds.contains(a.cursor), "automatic handoff from stacked screen " + screen.id)
+            let prior = b.posted.count
+            a.physical(.mouseMoved, x: -960, y: -200)
+            check(wait(1) { b.posted.count > prior } && host.phase == .controlling && peer.phase == .receiving,
+                  "initial reverse jump stays on peer from " + screen.id)
+            a.physical(.mouseMoved, x: 50)
+            check(wait(1) { b.posted.count > prior + 1 }, "pointer can move inward immediately")
+            a.physical(.mouseMoved, x: -60)
+            check(wait(1) { host.phase == .local && peer.phase == .local }
+                  && screen.bounds.contains(a.cursor), "returns to originating screen " + screen.id)
+        }
+        a.keysHeld = true
+        host.switchToPeer()
+        check(host.phase == .local, "button refuses a handoff with held input")
+        a.keysHeld = false
+        host.switchToPeer()
+        check(host.phase == .controlling && peer.phase == .receiving
+              && log.contains { $0.contains("按钮跨屏") }, "button uses the verified handoff path")
+        // Land on the upper display, move down to the inset display, then return from its left edge.
+        a.physical(.mouseMoved, x: 400, y: 800)
+        check(wait(1) { b.posted.last.map { main.bounds.contains($0.location) } == true },
+              "remote pointer moves through the native vertical seam")
+        a.physical(.mouseMoved, x: -200)
+        check(wait(1) { host.phase == .local && peer.phase == .local } && !a.cursorCaptured,
+              "return from the inset remote screen releases the pointer")
     }
 
     static func pairing() {
@@ -72,6 +145,7 @@ extension Smoke {
         let invitation = Invitation(Invitation.generate())!
         check(host.autoShare && peer.autoShare && host.clipboard && peer.clipboard && host.autoConnect && peer.autoConnect,
               "new installations default to reconnect, sharing and plain text sync")
+        check(host.sharing.relayTrackpad && peer.sharing.relayTrackpad, "new installations enable desktop swipes")
         boardA.clearContents(); boardA.setString("before pairing", forType: .string)
         boardB.clearContents(); boardB.setString("keep local", forType: .string)
         first.start(.listen, invitation: invitation, p2p: false)
@@ -87,8 +161,23 @@ extension Smoke {
         check(aStore.record?.secret == bStore.record?.secret && aStore.record?.secret.count == 32, "independent persistent shared secret")
         check(wait(3) { first.sharing.armed && second.sharing.armed && first.sharing.peerArmed && second.sharing.peerArmed },
               "both sides automatically armed after mutual confirmation")
+        check(boardB.string(forType: .string) == "keep local", "pre-pairing clipboard stays local")
+        boardA.clearContents(); boardA.setString("first after sharing", forType: .string)
+        host.syncClipboard()
+        check(wait(2) { boardB.string(forType: .string) == "first after sharing" },
+              "first copy before the initial service timer is delivered")
+        boardB.clearContents(); boardB.setString("older on B", forType: .string)
+        peer.syncClipboard()
+        boardA.clearContents(); boardA.setString("newer on A", forType: .string)
+        check(wait(2) { boardB.string(forType: .string) == "newer on A" }
+              && boardA.string(forType: .string) == "newer on A",
+              "late clipboard update yields to unpolled local text over authenticated transport")
+        boardA.clearContents(); boardA.setString("copy A", forType: .string)
+        boardB.clearContents(); boardB.setString("copy B", forType: .string)
         host.syncClipboard(); peer.syncClipboard()
-        check(!wait(0.15) { boardB.string(forType: .string) != "keep local" }, "pre-pairing clipboard stays local")
+        check(wait(2) { boardB.string(forType: .string) == "copy A" }
+              && !wait(0.15) { boardA.string(forType: .string) != "copy A" },
+              "concurrent network messages do not swap the two clipboards")
         first.sharing.disable()
         second.sharing.disable()
         check(wait(2) { !first.sharing.peerArmed && !second.sharing.peerArmed }, "both sides pause for layout changes")
@@ -102,10 +191,51 @@ extension Smoke {
         a.physical(.mouseMoved, point: edge, x: 4)
         a.physical(.mouseMoved, point: CGPoint(x: 1200, y: 450), x: -10)
         check(!wait(0.2) { first.sharing.phase != .local }, "moving away cancels delayed handoff")
+        boardA.clearContents(); boardA.setString("before crossing", forType: .string)
         a.physical(.mouseMoved, point: edge, x: 4)
-        check(wait(2) { first.sharing.phase == .controlling && b.cursor.x == -1597 }, "delayed entry on selected negative-coordinate display")
+        check(wait(2) { first.sharing.phase == .controlling && b.cursor.x == -1576 }, "delayed entry on selected negative-coordinate display")
+        check(boardB.string(forType: .string) == "before crossing", "pending clipboard is delivered before handoff")
         a.physical(.mouseMoved, x: -10)
+        check(wait(1) { b.posted.last?.location.x == -1586 } && first.sharing.phase == .controlling,
+              "small reverse motion after handoff does not trigger a return")
+        a.physical(.mouseMoved, x: 40)
+        check(wait(1) { b.posted.last?.location.x == -1546 }, "move into selected display before reversing")
+        boardB.clearContents(); boardB.setString("before returning", forType: .string)
+        a.physical(.mouseMoved, x: -80)
         check(wait(2) { first.sharing.phase == .local }, "return from external display")
+        check(boardA.string(forType: .string) == "before returning", "pending clipboard is delivered before return")
+        check(wait(3) {
+            if first.sharing.phase == .local { a.physical(.mouseMoved, point: edge, x: 4) }
+            return first.sharing.phase == .controlling
+        }, "handoff before temporary input interruption")
+        b.secureInput = true
+        let posted = b.posted.count
+        a.physical(.keyDown, key: 12)
+        check(wait(2) { second.sharing.recovering && !first.sharing.peerArmed && !a.cursorCaptured }
+              && b.handler == nil && b.posted.count == posted && prefB.bool(forKey: "resume"),
+              "secure input stops the tap, refuses remote keys and preserves the trusted preference")
+        boardA.clearContents(); boardA.setString("while suspended", forType: .string)
+        host.syncClipboard(); peer.syncClipboard()
+        b.keysHeld = true
+        b.secureInput = false
+        check(!wait(1.6) { second.sharing.armed }, "held keys prevent automatic recovery")
+        b.keysHeld = false
+        check(wait(3) { first.sharing.peerArmed && second.sharing.armed }
+              && first.sharing.phase == .local && second.sharing.phase == .local && !a.cursorCaptured,
+              "secure input recovery restores sharing without taking control")
+        host.syncClipboard(); peer.syncClipboard()
+        check(!wait(0.2) { boardB.string(forType: .string) == "while suspended" },
+              "clipboard changes during recovery are not replayed")
+        a.physical(.tapDisabledByTimeout)
+        check(first.sharing.recovering && wait(2) { !second.sharing.peerArmed }
+              && wait(3) { second.sharing.peerArmed && first.sharing.armed },
+              "isolated input timeout recovers on an authenticated connection")
+        check(first.diagnostics.contains("输入监听超时") && first.diagnostics.contains("已自动恢复")
+              && second.diagnostics.contains("对端键鼠共享已暂停"), "diagnostics distinguish input interruption from disconnect")
+        a.physical(.tapDisabledByTimeout)
+        check(!first.sharing.requested && !prefA.bool(forKey: "resume"), "repeated timeouts stop automatic retries")
+        first.sharing.enable()
+        check(wait(2) { second.sharing.peerArmed && first.sharing.armed }, "manual recovery after repeated timeout")
         check(wait(2) { host.profile?.clipboard == true && peer.profile?.clipboard == true }, "clipboard flags negotiated")
         host.syncClipboard(); peer.syncClipboard()
         boardA.clearContents(); boardA.setString("文字 123", forType: .string)
@@ -142,7 +272,10 @@ extension Smoke {
                     if first.sharing.phase == .local { a.physical(.mouseMoved, point: edge, x: 4) }
                     return first.sharing.phase == .controlling
                 }) else { check(false, "repeated entry"); return }
-                a.physical(.mouseMoved, x: -12)
+                let count = b.posted.count
+                a.physical(.mouseMoved, x: 32)
+                guard wait(1, until: { b.posted.count > count }) else { check(false, "repeated inward motion"); return }
+                a.physical(.mouseMoved, x: -64)
                 guard wait(2, until: { first.sharing.phase == .local && second.sharing.phase == .local }) else {
                     check(false, "repeated return"); return
                 }
@@ -158,6 +291,38 @@ extension Smoke {
             }
             check(true, "20 automatic reconnects with trusted keys")
         }
+        second.stop()
+        check(wait(4) { !host.verified }, "disconnect before unplugging display")
+        b.displays.removeLast()
+        second.sharing.refreshDisplays()
+        check(!prefB.bool(forKey: "resume") && second.sharing.selectedDisplay.isEmpty,
+              "offline unplug cancels the receiver's pending resume and invalid selection")
+        second.start(.browse, invitation: Invitation(key: bStore.record!.secret), p2p: false)
+        check(wait(12) { host.verified && peer.verified && second.sharing.peerArmed }
+              && !second.sharing.armed && !first.sharing.peerArmed, "changed offline layout requires manual enable")
+        second.sharing.enable()
+        check(wait(2) { first.sharing.peerArmed }, "manual enable approves current layout")
+        second.stop()
+        check(wait(4) { !host.verified }, "disconnect before missing display notification")
+        b.displays.append(external)
+        second.start(.browse, invitation: Invitation(key: bStore.record!.secret), p2p: false)
+        check(wait(12) { host.verified && peer.verified && second.sharing.peerArmed }
+              && !second.sharing.armed && !prefB.bool(forKey: "resume"),
+              "reconnect rechecks layout even if display-change notification was missed")
+        second.sharing.enable()
+        check(wait(2) { first.sharing.peerArmed }, "resume after verifying reattached display")
+        second.stop()
+        check(wait(4) { !host.verified }, "disconnect before inactive login session")
+        b.sessionActive = false
+        peer.runServices()
+        check(wait(1) { !prefB.bool(forKey: "resume") }, "inactive session latches manual resume while offline")
+        peer.stopServices()
+        b.sessionActive = true
+        second.start(.browse, invitation: Invitation(key: bStore.record!.secret), p2p: false)
+        check(wait(12) { host.verified && peer.verified && second.sharing.peerArmed } && !second.sharing.armed,
+              "unlocking offline does not silently re-arm on reconnect")
+        second.sharing.enable()
+        check(wait(2) { first.sharing.peerArmed }, "manual enable after offline lock")
         first.sharing.escapeModifiers = [.maskControl, .maskShift]
         first.sharing.escapeKey = 40
         check(a.physical(.keyDown, key: 40, flags: [.maskControl, .maskShift]) && !first.sharing.armed, "custom emergency shortcut")
@@ -174,7 +339,11 @@ extension Smoke {
         check(wait(2) { first.sharing.peerArmed } && !first.sharing.armed, "grant completes pending start without undoing emergency pause")
         first.sharing.enable()
         check(wait(2) { second.sharing.peerArmed }, "manual re-enable after emergency")
+        a.secureInput = true
+        check(wait(1) { first.sharing.recovering }, "watchdog pauses even without physical input")
         first.sharing.disable()
+        a.secureInput = false
+        check(!first.sharing.requested && !prefA.bool(forKey: "resume"), "cancelling recovery is a persistent manual pause")
         second.sharing.disable()
         second.stop()
         check(wait(4) { !host.verified }, "disconnect after manual pause")

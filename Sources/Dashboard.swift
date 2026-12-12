@@ -26,9 +26,17 @@ struct Dashboard: View {
                 HStack {
                     Text(desktop.page.rawValue).font(.system(size: 24, weight: .semibold))
                     Spacer()
-                    if desktop.page == .home {
+                    if desktop.page == .home && sharing.recovering {
+                        Button("取消自动恢复") { sharing.disable() }
+                    } else if desktop.page == .home && companion.verified {
+                        if sharing.controller {
+                            Button("切到对端") { sharing.switchToPeer() }
+                                .disabled(!sharing.armed || !sharing.peerArmed || sharing.phase != .local)
+                        }
                         Toggle("键鼠共享", isOn: Binding(get: { sharing.armed }, set: { _ in desktop.toggleSharing() }))
-                            .toggleStyle(.switch).disabled(!companion.verified)
+                            .toggleStyle(.switch)
+                    } else if desktop.page == .home {
+                        Text("键鼠共享 · 等待连接").foregroundColor(.secondary)
                     }
                 }.padding(.horizontal, 24).padding(.vertical, 18)
                 ScrollView {
@@ -48,7 +56,7 @@ struct Dashboard: View {
                     Circle().fill(companion.verified ? Color.green : Color.secondary).frame(width: 7, height: 7)
                     Text(desktop.controlStatus).lineLimit(2)
                     Spacer()
-                    Button("切回本机  ⌃⌥Esc") { sharing.disable("已紧急切回本机") }.disabled(!sharing.armed)
+                    Button("切回本机  ⌃⌥Esc") { sharing.disable("已紧急切回本机") }.disabled(!sharing.requested)
                 }.font(.callout).padding(.horizontal, 20).padding(.vertical, 10)
             }
         }.frame(minWidth: 790, minHeight: 580).background(Color(nsColor: .windowBackgroundColor))
@@ -265,16 +273,15 @@ struct Dashboard: View {
             } else { Text("登录启动需要 macOS 13 或更高版本。") }
             Toggle("启动和掉线后自动连接已信任设备", isOn: $companion.autoConnect)
             Toggle("连接已信任设备后自动开启键鼠共享", isOn: $companion.autoShare)
-            Text("网络重连后自动恢复。手动暂停或紧急切回后，须在控制中心重新开启。").font(.callout).foregroundColor(.secondary)
+            Text("网络重连、安全输入结束或偶发监听超时后可自动恢复。手动暂停、紧急切回、锁屏或撤权后须重新开启。").font(.callout).foregroundColor(.secondary)
         }
         card {
             Text("跨屏与输入").font(.headline)
-            Toggle("用三指或四指左右滑动切换对端桌面", isOn: $sharing.relayTrackpad)
+            Toggle("跨屏后将三指或四指桌面手势发给对端", isOn: $sharing.relayTrackpad)
                 .disabled(sharing.phase != .local)
-                .onChange(of: sharing.relayTrackpad) { UserDefaults.standard.set($0, forKey: "relayTrackpad") }
-            Text("使用此选项前，请在主控的「系统设置 → 触控板 → 更多手势」关闭「轻扫切换全屏显示应用程序」，否则系统可能优先切换本机桌面。此系统设置也会影响本机操作。")
+            Text("默认开启。控制对端时，左右滑切换对端桌面，上划打开对端调度中心。切回本机后手势照常使用。")
                 .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-            Text("保留本机手势时，跨屏后按住 Control 双指左右滑动。请确保对端已启用 Control + ← / → 切换空间快捷键。")
+            Text("主控为 macOS 26 或 27 时可实验性转发系统手势。两台都用 1.0.11 时，对端按自己的键盘快捷键设置执行。若无响应，请查看「连接管理 → 诊断记录」。")
                 .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
             Picker("边缘停留时间", selection: $delay) {
@@ -301,7 +308,7 @@ struct Dashboard: View {
                     UserDefaults.standard.set(value, forKey: "escape")
                 }
             }
-            Text("Control + Option + Esc 始终可用。").foregroundColor(.secondary)
+            Text("等待自动恢复时也可按 ⌃⌥Esc 取消恢复。若系统未响应，可从菜单栏取消自动恢复。").foregroundColor(.secondary)
             Divider()
             Toggle("同步文本剪贴板", isOn: $companion.clipboard)
             Text("仅同步双方开启后复制的纯文本，每次最多 64 KiB。暂停共享时停止同步。").font(.callout).foregroundColor(.secondary)

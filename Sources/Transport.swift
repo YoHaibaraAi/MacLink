@@ -54,12 +54,15 @@ struct Frame {
         case ping = 1, pong, arm, disarm, enter, accept, leave, move, button, key, scroll
         case hello, confirm, profile, clipboard, wake, sleepDisplay, forget, saved, powerError, selectDisplay
 
+        case desktopAction, desktopReceipt, clipboardUpdate
+
         var limit: Int {
             switch self {
             case .selectDisplay: return 160
             case .hello: return 2048
             case .profile: return 32768
             case .clipboard: return 65536
+            case .clipboardUpdate: return Kind.clipboard.limit + 16
             default: return 0
             }
         }

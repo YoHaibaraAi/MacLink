@@ -6,11 +6,13 @@ import Foundation
 final class TestInput: InputDevice {
     let bounds: CGRect
     var displays: [Monitor] = []
-    var environmentOK = true
+    var sessionActive = true
     var secureInput = false
     var permitted = true
     var keysHeld = false
     var posted: [CGEvent] = []
+    var bindings: [String: Any] = [:]
+    func desktopBinding(_ action: DesktopStep) -> DesktopBinding? { DesktopBinding.resolve(action, in: bindings) }
     var cursor = CGPoint.zero
     var allowCapture = true
     var cursorCaptured = false
@@ -74,8 +76,8 @@ extension Smoke {
               && swipe.update(points(4, 0.45)) == .previous,
               "finger-count changes reset origin and four-finger right moves back")
         _ = swipe.update([])
-        check(swipe.update(points(4, 0.5)) == nil && swipe.update(points(4, 0.49, 0.8)) == nil
-              && swipe.update(points(4, 0.2, 0.8)) == nil, "vertical gesture stays out of desktop navigation")
+        check(swipe.update(points(4, 0.5)) == nil && swipe.update(points(4, 0.49, 0.8)) == .missionControl
+              && swipe.update(points(4, 0.2, 0.8)) == nil, "upward swipe opens Mission Control once")
         var scroll = DesktopScroll()
         check(scroll.update(x: 90, y: 0, control: false, began: true, momentum: false, time: 1) == .pass
               && scroll.update(x: 1, y: 70, control: true, began: true, momentum: false, time: 2) == .pass,
@@ -89,6 +91,46 @@ extension Smoke {
     }
 
     static func cursorLifecycle() {
+        var jump = ParkingJump(from: CGPoint(x: 1631, y: -540), to: CGPoint(x: 672, y: -1004))
+        check(!jump.matches(x: 9, y: 2) && jump.matches(x: -958, y: -461)
+              && !jump.matches(x: -958, y: -461), "filter one parking jump, not ordinary pointer motion")
+        let landing = Monitor(id: "landing", name: "Landing", bounds: CGRect(x: -288, y: -1080, width: 1920, height: 1080), scale: 1)
+        for edge in Edge.allCases {
+            let port = ScreenPort([landing], selected: "", edge: edge)!
+            let boundary = port.entry(32000, inset: 0)!
+            var bounce = ReturnGuard()
+            check(!bounce.allowsReturn(at: boundary, from: port, now: 50)
+                  && !bounce.allowsReturn(at: boundary, from: port, now: 50.25)
+                  && bounce.allowsReturn(at: boundary, from: port, now: 50.45),
+                  "first motion cannot bounce back, sustained return works " + edge.title)
+            var deliberate = ReturnGuard()
+            _ = deliberate.allowsReturn(at: port.entry(32000, inset: 40)!, from: port, now: 50)
+            check(deliberate.allowsReturn(at: boundary, from: port, now: 50.01),
+                  "deliberate reversal after moving inside " + edge.title)
+        }
+        let transientDevice = TestInput(CGRect(x: 0, y: 0, width: 1280, height: 800))
+        let recovery = Sharing(device: transientDevice)
+        recovery.canRecover = { true }
+        recovery.connect(controller: true) { _ in }
+        transientDevice.secureInput = true
+        recovery.enable()
+        check(recovery.recovering && transientDevice.handler == nil, "connection during secure input waits without a tap")
+        transientDevice.sessionActive = false
+        check(wait(1) { !recovery.requested }, "locking during secure input cancels recovery")
+        transientDevice.sessionActive = true
+        recovery.enable()
+        transientDevice.permitted = false
+        check(wait(1) { !recovery.requested }, "permission loss cancels recovery")
+        transientDevice.permitted = true
+        recovery.enable()
+        recovery.disconnect()
+        transientDevice.secureInput = false
+        check(!recovery.requested && transientDevice.handler == nil, "disconnect cancels recovery without keeping a tap")
+        recovery.connect(controller: true) { _ in }
+        recovery.enable()
+        transientDevice.physical(.tapDisabledByUserInput)
+        check(!recovery.requested, "user-disabled input monitoring stays off")
+        recovery.disconnect()
         var calls: [String] = []
         var failHide = true, failDetach = true
         let cursor = LocalCursor(associate: { connected in
@@ -126,6 +168,7 @@ extension Smoke {
 
         let device = TestInput(CGRect(x: -1440, y: -200, width: 1440, height: 900))
         let sharing = Sharing(device: device)
+        sharing.relayTrackpad = false
         var sent: [Frame] = []
         sharing.connect(controller: true) { sent.append($0) }
         defer { sharing.disconnect() }
@@ -146,7 +189,7 @@ extension Smoke {
         device.allowCapture = true
         accept()
         check(sharing.phase == .controlling && device.cursorCaptured && device.swipe == nil,
-              "handoff does not wait for an application activation callback")
+              "background handoff works without a swipe handler after opting out")
         check(device.bounds.contains(device.cursor) && device.cursor.x < 0 && device.cursor.y < 0,
               "cursor stays inside selected negative-coordinate display")
         let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
@@ -181,7 +224,6 @@ extension Smoke {
         let keyboard = TestInput(CGRect(x: 0, y: 0, width: 1440, height: 900))
         let desktop = TestInput(CGRect(x: 0, y: 0, width: 2560, height: 1440))
         let controller = Sharing(device: keyboard), receiver = Sharing(device: desktop)
-        controller.relayTrackpad = true
         let host = Probe(sharing: controller), peer = Probe(sharing: receiver)
         defer { host.stop(); peer.stop() }
         host.start(.listen, invitation: invitation, p2p: false)
@@ -206,16 +248,37 @@ extension Smoke {
         enter()
         check(keyboard.cursorCaptured && !desktop.cursorCaptured && desktop.captures == 0,
               "only the controller captures its pointer")
-        check(desktop.cursor.x == 3 && abs(desktop.cursor.y - 720) < 2, "entry point mapped between display sizes")
+        check(desktop.cursor.x == 24 && abs(desktop.cursor.y - 720) < 2, "entry point mapped inside remote display")
         let gesture = keyboard.swipe
         check(gesture != nil && desktop.swipe == nil, "only the confirmed controller installs a gesture handler")
         gesture?(.next)
         gesture?(.previous)
-        check(wait(2) { desktop.posted.count == 4 }
-              && desktop.posted.map { $0.type } == [.keyDown, .keyUp, .keyDown, .keyUp]
-              && desktop.posted.map { $0.getIntegerValueField(.keyboardEventKeycode) } == [124, 124, 123, 123]
-              && desktop.posted.allSatisfy { $0.flags.contains(.maskControl) } && keyboard.posted.isEmpty,
-              "horizontal gestures switch desktops on the receiver only")
+        gesture?(.missionControl)
+        check(wait(2) { desktop.posted.count == 12 }
+              && desktop.posted.filter { $0.type == .keyDown }.map { $0.getIntegerValueField(.keyboardEventKeycode) } == [124, 123, 126]
+              && desktop.posted.filter { $0.type == .keyDown }.allSatisfy { $0.flags.contains([.maskControl, .maskNumericPad]) }
+              && desktop.posted.last?.flags == [] && keyboard.posted.isEmpty,
+              "receiver applies horizontal and Mission Control gestures with balanced shortcuts")
+        desktop.bindings["79"] = ["enabled": false]
+        gesture?(.previous)
+        check(wait(2) { controller.message.contains("快捷键关闭") } && desktop.posted.count == 12,
+              "disabled receiver shortcut reported without posting keys")
+        let nonControlShortcut = ["enabled": true, "value": ["type": "standard",
+            "parameters": [65535, 15, CGEventFlags.maskCommand.rawValue]]] as [String: Any]
+        desktop.bindings = ["79": nonControlShortcut, "81": nonControlShortcut]
+        receiver.receive(Frame(.key, InputWord.make(59, 3, flags: .maskControl)))
+        desktop.posted.removeAll()
+        let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                             wheel1: 0, wheel2: 86, wheel3: 0)!
+        scroll.flags = .maskControl
+        scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        check(keyboard.handler?(.scrollWheel, scroll) == true && wait(2) { desktop.posted.count == 6 }
+              && desktop.posted.map { $0.getIntegerValueField(.keyboardEventKeycode) } == [59, 55, 15, 15, 55, 59]
+              && desktop.posted.last?.flags == .maskControl,
+              "Control scroll capability and origin travel over Bonjour to a custom receiver shortcut")
+        receiver.receive(Frame(.key, InputWord.make(59, 2)))
+        check(desktop.posted.last?.flags == [], "forwarded Control releases normally after the shortcut")
+        desktop.bindings.removeAll()
         desktop.posted.removeAll()
         let consumed = keyboard.physical(.leftMouseDown)
         keyboard.physical(.leftMouseDragged, x: 81, y: 7)
@@ -226,8 +289,8 @@ extension Smoke {
         check(wait(2) { desktop.posted.count == 6 } && consumed, "remote events delivered and local input suppressed")
         check(desktop.posted.map { $0.type } == [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel, .keyDown, .keyUp],
               "movement flushed before button up and key order preserved")
-        check(desktop.posted[1].location.x == 84 && desktop.posted[4].flags.contains(.maskShift), "drag coordinates and modifier flags")
-        keyboard.physical(.mouseMoved, x: -100)
+        check(desktop.posted[1].location.x == 105 && desktop.posted[4].flags.contains(.maskShift), "drag coordinates and modifier flags")
+        keyboard.physical(.mouseMoved, x: -120)
         check(wait(2) { controller.phase == .local && receiver.phase == .local }, "shared edge returns control")
         let postedBefore = desktop.posted.count
         gesture?(.next)
