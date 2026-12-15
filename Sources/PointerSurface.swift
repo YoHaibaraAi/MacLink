@@ -146,3 +146,74 @@ final class PointerSurface: NSView {
         candidate = nil
     }
 }
+
+enum PointerHighlightMode: UInt64 {
+    case off, temporary, persistent
+}
+
+// NSEvent and NSPanel share AppKit's global coordinates, including negative
+// origins on external screens. The window follows the live pointer.
+final class PointerHighlight: NSView {
+    private var persistent = false
+    private var timer: Timer?
+    private var started = 0.0
+    private var progress: CGFloat = 0
+    private var reduceMotion = false
+
+    static func show(persistent: Bool) -> NSPanel {
+        let size = NSSize(width: 144, height: 144)
+        let frame = NSRect(origin: .zero, size: size)
+        let view = PointerHighlight(frame: frame)
+        let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.ignoresMouseEvents = true
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.contentView = view
+        view.persistent = persistent
+        view.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        view.started = ProcessInfo.processInfo.systemUptime
+        view.updatePosition()
+        panel.orderFrontRegardless()
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak view] timer in
+            guard let view = view else { timer.invalidate(); return }
+            view.updatePosition()
+        }
+        view.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        return panel
+    }
+
+    func hide() {
+        timer?.invalidate()
+        timer = nil
+        window?.close()
+    }
+
+    private func updatePosition() {
+        progress = ProcessInfo.processInfo.systemUptime - started
+        guard let panel = window, persistent || progress < 1 else { hide(); return }
+        let point = NSEvent.mouseLocation
+        let origin = NSPoint(x: point.x - bounds.midX, y: point.y - bounds.midY)
+        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
+        if !persistent { panel.alphaValue = min(1, (1 - progress) * 4) }
+        if progress < 1 { needsDisplay = true }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let base: CGFloat = persistent ? 19 : 25
+        let radius = reduceMotion ? base : base + 39 * pow(max(0, 1 - progress * 2), 2)
+        let ring = NSBezierPath(ovalIn: bounds.insetBy(dx: bounds.midX - radius, dy: bounds.midY - radius))
+        let thickness: CGFloat = persistent ? 0.6 : 1
+        for (width, color) in [(10.0, NSColor.black.withAlphaComponent(0.75)), (7.0, NSColor.white), (5.0, NSColor.systemOrange)] {
+            ring.lineWidth = width * thickness
+            color.setStroke()
+            ring.stroke()
+        }
+    }
+}

@@ -50,6 +50,14 @@ final class Sharing: ObservableObject {
     @Published var edge = Edge.right
     @Published var selectedDisplay = ""
     @Published var relayTrackpad = true
+    @Published var pointerHighlight = PointerHighlightMode.temporary {
+        didSet {
+            guard controller, armed, pointerHighlight != oldValue else { return }
+            updatePointerHighlight(pointerHighlight)
+        }
+    }
+    private var receivingHighlight = PointerHighlightMode.off
+    private var locating = false
     @Published private(set) var displays: [Monitor] = []
     var delayMS = 0
     var escapeKey: Int64 = 53 { didSet { refreshRecoveryShortcuts() } }
@@ -69,7 +77,22 @@ final class Sharing: ObservableObject {
     private var pendingEdge: (screen: String, work: DispatchWorkItem)?
     private var activePort: ScreenPort?
 
+    private var sleeping = false
+
+    func setSleeping(_ value: Bool) {
+        sleeping = value
+        if value { pauseForSession() }
+        else if !recovering { refreshDisplays() }
+    }
+
+    func pauseForSession() {
+        guard requested else { return }
+        suspend("屏幕休眠或会话已锁定，等待亮屏并解锁")
+    }
+
     func refreshDisplays() {
+        // Sleeping monitors may temporarily disappear from NSScreen.screens.
+        guard !sleeping else { return }
         let updated = device.displays
         // AppKit can enumerate the same displays in a different order.
         guard updated != displays else { return }
@@ -81,9 +104,9 @@ final class Sharing: ObservableObject {
         if !updated.contains(where: { $0.id == selectedDisplay }) { selectedDisplay = "" }
     }
 
-    var sessionActive: Bool { device.sessionActive }
+    var sessionActive: Bool { !sleeping && device.sessionActive }
     var hasInputPermissions: Bool { device.permitted }
-    var inputSafe: Bool { device.sessionActive && !device.secureInput && device.permitted }
+    var inputSafe: Bool { sessionActive && !device.secureInput && device.permitted }
     private let device: InputDevice
     private let remote: RemoteInput
     private let recoveryShortcuts: RecoveryShortcuts?
@@ -93,9 +116,10 @@ final class Sharing: ObservableObject {
     private var returnGuard = ReturnGuard()
     private var fraction: UInt16 = 32768
     private var retryAfter = 0.0
-    private var desktopCapabilities: UInt64 = 0
-    private var peerDesktopActions: Bool { desktopCapabilities & 1 != 0 }
-    private var peerControlScroll: Bool { desktopCapabilities & 2 != 0 }
+    private var peerCapabilities: UInt64 = 0
+    private var peerPointerHighlight: Bool { peerCapabilities & 4 != 0 }
+    private var peerDesktopActions: Bool { peerCapabilities & 1 != 0 }
+    private var peerControlScroll: Bool { peerCapabilities & 2 != 0 }
     private var requestTime = 0.0
     private var requestedByButton = false
     private var desktopScroll = DesktopScroll()
@@ -128,15 +152,20 @@ final class Sharing: ObservableObject {
     func disconnect() {
         disable("共享已停止", preserveResume: true)
         peerArmed = false
-        desktopCapabilities = 0
+        peerCapabilities = 0
         connected = false
         send = nil
     }
 
-    func enable() {
+    func enable(automatic: Bool = false) {
         guard connected, !requested else { return }
         guard hasInputPermissions else { message = "等待本机权限，请完成授权后重新检查。"; return }
-        guard device.sessionActive else { message = "请解锁 Mac 后手动开启共享。"; return }
+        guard sessionActive else {
+            guard canRecover?() == true else { message = "请亮屏并解锁 Mac 后开启共享。"; return }
+            monitorEnvironment()
+            suspend("等待亮屏并解锁")
+            return
+        }
         if device.secureInput {
             guard canRecover?() == true else { message = "请离开密码输入框后手动开启共享。"; return }
             monitorEnvironment()
@@ -144,7 +173,11 @@ final class Sharing: ObservableObject {
             return
         }
         monitorEnvironment()
-        startInput()
+        if automatic && device.keysHeld {
+            suspend("等待松开按键和鼠标按钮")
+        } else {
+            startInput()
+        }
     }
 
     private func startInput() {
@@ -159,7 +192,8 @@ final class Sharing: ObservableObject {
         safeSince = nil
         message = ""
         note?(resuming ? "本机键鼠共享已自动恢复，指针留在本机" : "本机键鼠共享已开启")
-        send?(Frame(.arm, 3))
+        if controller && pointerHighlight == .persistent { device.highlightPointer(.persistent) }
+        send?(Frame(.arm, 7)) // Desktop actions, Control-scroll and pointer location.
     }
 
     private func monitorEnvironment() {
@@ -167,10 +201,6 @@ final class Sharing: ObservableObject {
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.checkEnvironment() }
         RunLoop.main.add(timer, forMode: .common)
         watchdog = timer
-        let workspace = NSWorkspace.shared.notificationCenter
-        observe(workspace, NSWorkspace.sessionDidResignActiveNotification, "已切换登录会话，请重新启用共享。")
-        observe(workspace, NSWorkspace.willSleepNotification, "Mac 进入睡眠，请唤醒后重新启用共享。")
-        observe(workspace, NSWorkspace.screensDidSleepNotification, "显示器已休眠，请亮屏后重新启用共享。")
         observe(NotificationCenter.default, NSApplication.willTerminateNotification, "应用退出", preserveResume: true)
         let center = NotificationCenter.default
         let token = center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.refreshDisplays() }
@@ -200,14 +230,17 @@ final class Sharing: ObservableObject {
     // Keep only the environment watchdog and emergency shortcuts while paused.
     // No ordinary input tap or remote key state survives the interruption.
     private func suspend(_ reason: String) {
-        guard connected, device.sessionActive, device.permitted, canRecover?() == true else {
+        guard connected, device.permitted, canRecover?() == true else {
             disable(reason + "，请在确认系统状态后手动开启共享。")
             return
         }
+        if recovering { safeSince = nil; return }
         let wasArmed = armed
         resetControl()
+        device.highlightPointer(.off)
         armed = false
         recovering = true
+        locating = false
         safeSince = nil
         device.stop()
         message = reason + "，已暂停键鼠和剪贴板。按 ⌃⌥Esc 或从菜单栏取消自动恢复。"
@@ -218,16 +251,19 @@ final class Sharing: ObservableObject {
 
     private func checkEnvironment() {
         guard requested else { return }
-        if !device.sessionActive {
-            disable("本机会话已锁定或离开，请解锁后重新启用共享。")
-        } else if !device.permitted {
+        if !device.permitted {
             disable("本机输入权限已失效，请重新授权并启用共享。")
         } else if recovering {
             guard connected, canRecover?() == true else { disable("自动恢复已取消"); return }
-            guard !device.secureInput, !device.keysHeld else { safeSince = nil; return }
+            guard sessionActive, !device.secureInput, !device.keysHeld else { safeSince = nil; return }
             let now = ProcessInfo.processInfo.systemUptime
             guard let since = safeSince else { safeSince = now; return }
-            if now - since >= 1 { startInput() }
+            if now - since >= 1 {
+                refreshDisplays()
+                if recovering { startInput() }
+            }
+        } else if !sessionActive {
+            pauseForSession()
         } else if device.secureInput {
             suspend("安全输入已启用")
         } else if phase == .controlling && !device.cursorCaptured {
@@ -245,9 +281,11 @@ final class Sharing: ObservableObject {
         let wasArmed = armed
         let wasRequested = requested
         resetControl()
+        device.highlightPointer(.off)
         armed = false
         recovering = false
         recoveryShortcuts?.stop()
+        locating = false
         safeSince = nil
         watchdog?.invalidate()
         watchdog = nil
@@ -262,7 +300,31 @@ final class Sharing: ObservableObject {
         if wasArmed { send?(Frame(.disarm, 0)) }
     }
 
-    private func resetControl() {
+    func locatePointer() {
+        let current = phase == .receiving ? receivingHighlight : pointerHighlight
+        let persistent = armed && (controller || phase == .receiving) && current == .persistent
+        updatePointerHighlight(persistent ? .persistent : .temporary)
+    }
+
+    private func updatePointerHighlight(_ mode: PointerHighlightMode) {
+        guard sessionActive else { return }
+        if phase == .controlling {
+            guard armed, peerArmed, inputSafe else { return }
+            guard peerPointerHighlight else {
+                message = "请将对端升级至 1.0.12 或更高版本后再定位指针。"
+                return
+            }
+            forward(.locatePointer, token | mode.rawValue)
+        } else {
+            device.highlightPointer(mode)
+        }
+    }
+
+    private func resetControl(showReturn: Bool = false) {
+        if phase == .receiving {
+            receivingHighlight = .off
+            device.highlightPointer(.off)
+        }
         cancelEdge()
         requestedByButton = false
         let previous = phase
@@ -272,18 +334,19 @@ final class Sharing: ObservableObject {
         dx = 0; dy = 0
         phase = .local
         remote.release()
-        if previous == .controlling, device.sessionActive, let p = activePort?.entry(fraction),
+        if previous == .controlling, sessionActive, let p = activePort?.entry(fraction),
            device.displays.contains(where: { $0.bounds.contains(p) }) { device.warp(p) }
         activePort = nil
         retryAfter = ProcessInfo.processInfo.systemUptime + 0.35
         if previous == .controlling || previous == .requesting { device.releaseCursor() }
+        if showReturn && previous == .controlling && inputSafe { device.highlightPointer(pointerHighlight) }
     }
 
     private var token: UInt64 { UInt64(id) << 32 }
     private func leave() {
         if phase == .receiving { beforeHandoff?() }
         let value = token | UInt64(fraction)
-        resetControl()
+        resetControl(showReturn: true)
         send?(Frame(.leave, value))
     }
 
@@ -291,14 +354,14 @@ final class Sharing: ObservableObject {
         guard connected else { return }
         switch frame.kind {
         case .arm:
-            desktopCapabilities = frame.sequence
+            peerCapabilities = frame.sequence
             peerArmed = true
             note?("对端键鼠共享已开启")
         case .disarm:
-            desktopCapabilities = 0
+            peerCapabilities = 0
             peerArmed = false
             note?("对端键鼠共享已暂停，连接仍在")
-            resetControl()
+            resetControl(showReturn: armed)
         case .enter:
             guard !controller, armed, peerArmed, phase == .local, inputSafe,
                   let edge = Edge(rawValue: UInt8(truncatingIfNeeded: frame.sequence >> 16)) else { return }
@@ -333,8 +396,12 @@ final class Sharing: ObservableObject {
                 note?(message)
                 return
             }
+            device.highlightPointer(.off)
             phase = .controlling
             message = ""
+            if peerPointerHighlight && pointerHighlight != .off {
+                updatePointerHighlight(pointerHighlight)
+            }
             note?("跨屏已确认 · 正在控制对端")
         case .leave:
             guard phase != .local, token == (frame.sequence & 0xffffffff00000000) else { return }
@@ -343,7 +410,13 @@ final class Sharing: ObservableObject {
                 note?(message)
             } else { note?("对端结束跨屏，已回到本机") }
             fraction = UInt16(truncatingIfNeeded: frame.sequence)
-            resetControl()
+            resetControl(showReturn: true)
+        case .locatePointer:
+            guard !controller, phase == .receiving, armed, peerArmed, peerPointerHighlight,
+                  frame.sequence & ~UInt64(255) == token, inputSafe,
+                  let mode = PointerHighlightMode(rawValue: frame.sequence & 255) else { return }
+            receivingHighlight = mode
+            device.highlightPointer(mode)
         case .desktopAction:
             guard !controller, phase == .receiving, armed, peerArmed, peerDesktopActions,
                   frame.sequence & ~UInt64(511) == token,
@@ -400,7 +473,7 @@ final class Sharing: ObservableObject {
     // Session loss takes precedence over temporary secure input. Both sides
     // check at delivery, including delayed motion, without waiting for the watchdog.
     private func sessionAllowsInput() -> Bool {
-        guard device.sessionActive else { disable("当前系统会话不支持共享"); return false }
+        guard sessionActive else { pauseForSession(); return false }
         guard !device.secureInput else { suspend("安全输入已启用"); return false }
         return true
     }
@@ -432,6 +505,19 @@ final class Sharing: ObservableObject {
         if phase == .controlling && !device.cursorCaptured {
             leave()
             return false
+        }
+        if (type == .keyDown || type == .keyUp), e.getIntegerValueField(.keyboardEventKeycode) == kVK_ANSI_L {
+            if locating {
+                if type == .keyUp { locating = false }
+                return true
+            }
+            let modifiers: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand, .maskShift]
+            if type == .keyDown, e.flags.intersection(modifiers) == [.maskControl, .maskAlternate],
+               e.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                locating = true
+                locatePointer()
+                return true
+            }
         }
         guard controller else { return false }
         let x = e.getIntegerValueField(.mouseEventDeltaX), y = e.getIntegerValueField(.mouseEventDeltaY)

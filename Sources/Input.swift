@@ -87,6 +87,7 @@ protocol InputDevice: AnyObject {
     var desktopGestureSource: String { get }
     func releaseCursor()
     func warp(_ p: CGPoint)
+    func highlightPointer(_ mode: PointerHighlightMode)
     func post(_ event: CGEvent)
 }
 
@@ -229,7 +230,8 @@ final class MacInput: InputDevice {
     var secureInput: Bool { IsSecureEventInputEnabled() }
     var permitted: Bool { Self.permitted }
     var sessionActive: Bool {
-        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+        guard CGDisplayIsAsleep(CGMainDisplayID()) == 0,
+              let session = CGSessionCopyCurrentDictionary() as? [String: Any],
               session[kCGSessionOnConsoleKey as String] as? Bool == true,
               session["CGSSessionScreenIsLocked"] as? Bool != true,
               let front = NSWorkspace.shared.frontmostApplication,
@@ -368,6 +370,11 @@ final class MacInput: InputDevice {
         if let source = source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         source = nil
         tap = nil
+    }
+    private var highlight: NSPanel?
+    func highlightPointer(_ mode: PointerHighlightMode) {
+        (highlight?.contentView as? PointerHighlight)?.hide()
+        highlight = mode == .off ? nil : PointerHighlight.show(persistent: mode == .persistent)
     }
     func warp(_ p: CGPoint) { CGWarpMouseCursorPosition(p) }
     func post(_ event: CGEvent) {

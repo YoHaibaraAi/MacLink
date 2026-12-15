@@ -143,6 +143,7 @@ final class MacLinkApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let name = desktop.companion.pair?.name { add(name, nil) }
         menu.addItem(.separator())
         add("打开控制中心", #selector(home))
+        add("定位指针", #selector(locatePointer))
         add(desktop.sharing.recovering ? "取消自动恢复" : (desktop.sharing.armed ? "暂停共享" : "启用键鼠共享"),
             #selector(toggle), enabled: desktop.companion.verified)
         add("立即切回本机  ⌃⌥Esc", #selector(emergency), enabled: desktop.sharing.requested)
@@ -150,6 +151,7 @@ final class MacLinkApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         add("退出 MacLink", #selector(quit))
     }
+    @objc private func locatePointer() { desktop.sharing.locatePointer() }
     @objc private func toggle() { desktop.toggleSharing() }
     @objc private func emergency() { desktop.sharing.disable("已紧急切回本机") }
     @objc private func home() { desktop.page = .home; openWindow() }

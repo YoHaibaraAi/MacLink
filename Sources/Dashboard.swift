@@ -273,15 +273,29 @@ struct Dashboard: View {
             } else { Text("登录启动需要 macOS 13 或更高版本。") }
             Toggle("启动和掉线后自动连接已信任设备", isOn: $companion.autoConnect)
             Toggle("连接已信任设备后自动开启键鼠共享", isOn: $companion.autoShare)
-            Text("网络重连、安全输入结束或偶发监听超时后可自动恢复。手动暂停、紧急切回、锁屏或撤权后须重新开启。").font(.callout).foregroundColor(.secondary)
+            Text("亮屏解锁、网络重连或安全输入结束后自动恢复。手动暂停、紧急切回、撤权或屏幕布局变化后须重新开启。").font(.callout).foregroundColor(.secondary)
         }
         card {
             Text("跨屏与输入").font(.headline)
+            if desktop.role == .listen {
+                Picker("指针定位", selection: $sharing.pointerHighlight) {
+                    Text("仅手动").tag(PointerHighlightMode.off)
+                    Text("跨屏时短暂显示").tag(PointerHighlightMode.temporary)
+                    Text("始终显示").tag(PointerHighlightMode.persistent)
+                }.pickerStyle(.segmented)
+            } else {
+                Text("跨屏时的指针定位方式由主控 Mac 设置。").font(.callout).foregroundColor(.secondary)
+            }
+            HStack {
+                Button("定位指针") { sharing.locatePointer() }
+                Text(modifiers == 0 && escape == 37 ? "⌃⌥L 已用作紧急切回，请使用定位按钮。" : "共享期间按 ⌃⌥L，在指针所在的 Mac 上显示圆环。")
+                    .font(.callout).foregroundColor(.secondary)
+            }
             Toggle("跨屏后将三指或四指桌面手势发给对端", isOn: $sharing.relayTrackpad)
                 .disabled(sharing.phase != .local)
             Text("默认开启。控制对端时，左右滑切换对端桌面，上划打开对端调度中心。切回本机后手势照常使用。")
                 .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-            Text("主控为 macOS 26 或 27 时可实验性转发系统手势。两台都用 1.0.11 时，对端按自己的键盘快捷键设置执行。若无响应，请查看「连接管理 → 诊断记录」。")
+            Text("主控为 macOS 26 或 27 时可实验性转发系统手势。两台都用 1.0.11 或更高版本时，对端按自己的键盘快捷键设置执行。若无响应，请查看「连接管理 → 诊断记录」。")
                 .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
             Picker("边缘停留时间", selection: $delay) {

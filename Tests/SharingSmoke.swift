@@ -13,6 +13,13 @@ final class TestInput: InputDevice {
     var posted: [CGEvent] = []
     var bindings: [String: Any] = [:]
     func desktopBinding(_ action: DesktopStep) -> DesktopBinding? { DesktopBinding.resolve(action, in: bindings) }
+    var highlights = 0
+    var highlight = PointerHighlightMode.off
+    var highlighted: Bool { highlight != .off }
+    func highlightPointer(_ mode: PointerHighlightMode) {
+        highlight = mode
+        if highlighted { highlights += 1 }
+    }
     var cursor = CGPoint.zero
     var allowCapture = true
     var cursorCaptured = false
@@ -116,7 +123,7 @@ extension Smoke {
         recovery.enable()
         check(recovery.recovering && transientDevice.handler == nil, "connection during secure input waits without a tap")
         transientDevice.sessionActive = false
-        check(wait(1) { !recovery.requested }, "locking during secure input cancels recovery")
+        check(!wait(1.3) { recovery.armed } && recovery.recovering && transientDevice.handler == nil, "lock during secure input waits without resuming")
         transientDevice.sessionActive = true
         recovery.enable()
         transientDevice.permitted = false
@@ -130,6 +137,13 @@ extension Smoke {
         recovery.enable()
         transientDevice.physical(.tapDisabledByUserInput)
         check(!recovery.requested, "user-disabled input monitoring stays off")
+        recovery.disconnect()
+        transientDevice.keysHeld = true
+        recovery.connect(controller: true) { _ in }
+        recovery.enable(automatic: true)
+        check(recovery.recovering && transientDevice.handler == nil, "trusted reconnect waits for held keys")
+        transientDevice.keysHeld = false
+        check(wait(3) { recovery.armed }, "reconnect arms after held keys are released")
         recovery.disconnect()
         var calls: [String] = []
         var failHide = true, failDetach = true
@@ -190,6 +204,9 @@ extension Smoke {
         accept()
         check(sharing.phase == .controlling && device.cursorCaptured && device.swipe == nil,
               "background handoff works without a swipe handler after opting out")
+        let beforeLocate = sent.count
+        sharing.locatePointer()
+        check(sent.count == beforeLocate && !device.highlighted, "old peer never receives an unknown locator frame")
         check(device.bounds.contains(device.cursor) && device.cursor.x < 0 && device.cursor.y < 0,
               "cursor stays inside selected negative-coordinate display")
         let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,

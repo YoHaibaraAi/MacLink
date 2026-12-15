@@ -26,9 +26,11 @@ extension Smoke {
               "existing opt-outs and paused state override new defaults")
         check(saved.sharing.relayTrackpad && defaults.persistentDomain(forName: name)?["relayTrackpad"] == nil,
               "upgrade enables swipes without writing an explicit choice")
+        saved.sharing.pointerHighlight = .persistent
         saved.sharing.relayTrackpad = false
         let reopened = Companion(sharing: Sharing(device: device), store: store, preferences: defaults,
                                  textSync: TextSync(board: board))
+        check(reopened.sharing.pointerHighlight == .persistent, "persistent pointer mode survives relaunch")
         check(!reopened.sharing.relayTrackpad, "explicit swipe opt-out survives relaunch")
         reopened.sharing.relayTrackpad = true
         check(defaults.persistentDomain(forName: name)?["relayTrackpad"] as? Bool == true,
@@ -90,6 +92,10 @@ extension Smoke {
         host.switchToPeer()
         check(host.phase == .local && !a.cursorCaptured, "button cannot bypass peer consent")
         peer.enable()
+        let locateFlags: CGEventFlags = [.maskControl, .maskAlternate]
+        check(a.physical(.keyDown, key: 37, flags: locateFlags) && a.physical(.keyUp, key: 37)
+              && a.highlights == 1 && b.highlights == 0, "locator targets only the local pointer before handoff")
+        check(!a.physical(.keyDown, key: 37) && !a.physical(.keyUp, key: 37), "plain L is unaffected")
         host.delayMS = 100
         for (point, screen) in [(lowerEdge, main), (upperEdge, upper)] {
             check(wait(2) {
@@ -97,6 +103,13 @@ extension Smoke {
                 return host.phase == .controlling && peer.phase == .receiving
             } && screen.bounds.contains(a.cursor), "automatic handoff from stacked screen " + screen.id)
             let prior = b.posted.count
+            check(!a.highlighted && b.highlighted, "entry highlights only the receiving screen")
+            let count = b.highlights
+            peer.receive(Frame(.locatePointer, 0))
+            check(b.highlights == count, "receiver rejects a stale pointer token")
+            check(a.physical(.keyDown, key: 37, flags: locateFlags) && a.physical(.keyUp, key: 37)
+                  && b.highlights == count + 1 && b.posted.count == prior && !a.highlighted,
+                  "locator shortcut reaches the active peer without typing L")
             a.physical(.mouseMoved, x: -960, y: -200)
             check(wait(1) { b.posted.count > prior } && host.phase == .controlling && peer.phase == .receiving,
                   "initial reverse jump stays on peer from " + screen.id)
@@ -105,7 +118,9 @@ extension Smoke {
             a.physical(.mouseMoved, x: -60)
             check(wait(1) { host.phase == .local && peer.phase == .local }
                   && screen.bounds.contains(a.cursor), "returns to originating screen " + screen.id)
+            check(a.highlighted && !b.highlighted, "return highlights only the originating screen")
         }
+        host.pointerHighlight = .off
         a.keysHeld = true
         host.switchToPeer()
         check(host.phase == .local, "button refuses a handoff with held input")
@@ -113,6 +128,13 @@ extension Smoke {
         host.switchToPeer()
         check(host.phase == .controlling && peer.phase == .receiving
               && log.contains { $0.contains("按钮跨屏") }, "button uses the verified handoff path")
+        check(!b.highlighted, "automatic highlight can be disabled")
+        host.locatePointer()
+        check(b.highlighted, "manual location still works when automatic highlighting is off")
+        host.pointerHighlight = .persistent
+        check(b.highlight == .persistent && !a.highlighted, "persistent locator moves to the active peer")
+        host.locatePointer()
+        check(b.highlight == .persistent, "manual location keeps persistent mode")
         // Land on the upper display, move down to the inset display, then return from its left edge.
         a.physical(.mouseMoved, x: 400, y: 800)
         check(wait(1) { b.posted.last.map { main.bounds.contains($0.location) } == true },
@@ -120,6 +142,15 @@ extension Smoke {
         a.physical(.mouseMoved, x: -200)
         check(wait(1) { host.phase == .local && peer.phase == .local } && !a.cursorCaptured,
               "return from the inset remote screen releases the pointer")
+        check(a.highlight == .persistent && !b.highlighted, "persistent locator follows return")
+        host.disable()
+        check(!a.highlighted && !b.highlighted, "pause hides the persistent locator")
+        host.enable()
+        check(a.highlight == .persistent, "persistent locator returns on enable")
+        host.switchToPeer()
+        check(!a.highlighted && b.highlight == .persistent, "persistent mode follows a new handoff automatically")
+        host.pointerHighlight = .off
+        check(!a.highlighted && !b.highlighted, "manual-only mode immediately dismisses the remote ring")
     }
 
     static func pairing() {
@@ -315,14 +346,20 @@ extension Smoke {
         check(wait(4) { !host.verified }, "disconnect before inactive login session")
         b.sessionActive = false
         peer.runServices()
-        check(wait(1) { !prefB.bool(forKey: "resume") }, "inactive session latches manual resume while offline")
+        check(!wait(0.5) { !prefB.bool(forKey: "resume") }, "offline lock preserves automatic sharing")
         peer.stopServices()
-        b.sessionActive = true
         second.start(.browse, invitation: Invitation(key: bStore.record!.secret), p2p: false)
-        check(wait(12) { host.verified && peer.verified && second.sharing.peerArmed } && !second.sharing.armed,
-              "unlocking offline does not silently re-arm on reconnect")
-        second.sharing.enable()
-        check(wait(2) { first.sharing.peerArmed }, "manual enable after offline lock")
+        check(wait(12) { host.verified && peer.verified && second.sharing.recovering }
+              && !first.sharing.peerArmed && b.handler == nil, "locked reconnect waits without monitoring input")
+        b.sessionActive = true
+        check(wait(3) { first.sharing.peerArmed && second.sharing.armed }, "unlock resumes the trusted connection")
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspace.post(name: NSWorkspace.willSleepNotification, object: nil)
+        workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+        check(!wait(1.5) { first.sharing.armed || second.sharing.armed }, "system wake waits for display wake")
+        workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        check(wait(3) { first.sharing.peerArmed && second.sharing.peerArmed }, "both sides resume after display wake")
         first.sharing.escapeModifiers = [.maskControl, .maskShift]
         first.sharing.escapeKey = 40
         check(a.physical(.keyDown, key: 40, flags: [.maskControl, .maskShift]) && !first.sharing.armed, "custom emergency shortcut")

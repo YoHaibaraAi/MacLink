@@ -65,6 +65,7 @@ final class Companion: ObservableObject {
     private var waitingForPermissions = false
     private var sessionActivity: NSObjectProtocol?
     private var screensOff = false
+    private var systemAsleep = false
     private var timer: Timer?
     private var tick = 0
     private var subscriptions = Set<AnyCancellable>()
@@ -80,7 +81,7 @@ final class Companion: ObservableObject {
         self.textSync = textSync
         // Registered defaults never overwrite an explicit opt-out or an emergency pause.
         preferences.register(defaults: ["autoConnect": true, "autoShare": true, "resume": true,
-                                        "clipboard": true, "relayTrackpad": true, "acOnly": true,
+                                        "clipboard": true, "relayTrackpad": true, "pointerHighlight": 1, "acOnly": true,
                                         "delay": 100, "escape": 53])
         autoConnect = preferences.bool(forKey: "autoConnect")
         autoShare = preferences.bool(forKey: "autoShare")
@@ -94,6 +95,11 @@ final class Companion: ObservableObject {
         sharing.relayTrackpad = preferences.bool(forKey: "relayTrackpad")
         sharing.$relayTrackpad.dropFirst().sink { [weak self] enabled in
             self?.preferences.set(enabled, forKey: "relayTrackpad")
+        }.store(in: &subscriptions)
+        let highlight = preferences.integer(forKey: "pointerHighlight")
+        sharing.pointerHighlight = PointerHighlightMode(rawValue: UInt64(clamping: highlight)) ?? .temporary
+        sharing.$pointerHighlight.dropFirst().sink { [weak self] mode in
+            self?.preferences.set(Int(mode.rawValue), forKey: "pointerHighlight")
         }.store(in: &subscriptions)
         sharing.escapeKey = Int64(preferences.integer(forKey: "escape"))
         sharing.escapeModifiers = Shortcut.modifiers[preferences.integer(forKey: "modifiers")] ?? [.maskControl, .maskAlternate]
@@ -130,22 +136,24 @@ final class Companion: ObservableObject {
         sharing.$selectedDisplay.sink { [weak self] id in self?.preferences.set(id, forKey: "display") }.store(in: &subscriptions)
         sharing.$edge.sink { [weak self] edge in self?.preferences.set(Int(edge.rawValue), forKey: "direction") }.store(in: &subscriptions)
         let notifications = NSWorkspace.shared.notificationCenter
-        // The input tap and its observers go away on disconnect. Keep the
-        // independent safety latch alive until the next manual enable.
-        for event in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.willSleepNotification,
-                      NSWorkspace.screensDidSleepNotification] {
+        // Keep sleep state across disconnects, even when the input tap is gone.
+        notifications.publisher(for: NSWorkspace.sessionDidResignActiveNotification).sink { [weak self] _ in
+            self?.sharing.pauseForSession()
+        }.store(in: &subscriptions)
+        for event in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
+                      NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification] {
             notifications.publisher(for: event).sink { [weak self] _ in
-                self?.requireManualResume()
+                guard let self = self else { return }
+                switch event {
+                case NSWorkspace.willSleepNotification: self.systemAsleep = true
+                case NSWorkspace.didWakeNotification: self.systemAsleep = false
+                case NSWorkspace.screensDidSleepNotification: self.screensOff = true
+                default: self.screensOff = false
+                }
+                self.sharing.setSleeping(self.systemAsleep || self.screensOff)
+                self.refreshPower()
             }.store(in: &subscriptions)
         }
-        notifications.publisher(for: NSWorkspace.screensDidSleepNotification).sink { [weak self] _ in
-            self?.screensOff = true
-            self?.refreshPower()
-        }.store(in: &subscriptions)
-        notifications.publisher(for: NSWorkspace.screensDidWakeNotification).sink { [weak self] _ in
-            self?.screensOff = false
-            self?.refreshPower()
-        }.store(in: &subscriptions)
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .sink { [weak self] _ in self?.sharing.refreshDisplays(); self?.publish() }.store(in: &subscriptions)
     }
@@ -157,8 +165,6 @@ final class Companion: ObservableObject {
             guard let self = self else { return }
             self.tick += 1
             if self.tick % 7 == 0 { self.refreshPower() }
-            if self.pair != nil && !self.verified && self.preferences.bool(forKey: "resume")
-                && !self.sharing.sessionActive { self.requireManualResume() }
             self.syncClipboard()
         }
         self.timer = timer
@@ -264,8 +270,6 @@ final class Companion: ObservableObject {
         if layoutChanged {
             requireManualResume()
             sharing.disable("离线期间屏幕布局已变化，请确认显示器后手动开启键鼠共享。")
-        } else if !sharing.sessionActive {
-            requireManualResume()
         }
         publish()
         onVerified?()
@@ -298,7 +302,7 @@ final class Companion: ObservableObject {
     private func enableIfRequested() {
         guard shouldResume, !sharing.requested else { return }
         waitingForPermissions = !sharing.hasInputPermissions
-        sharing.enable()
+        sharing.enable(automatic: true)
     }
 
     func permissionsBecameReady() {

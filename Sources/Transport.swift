@@ -54,7 +54,7 @@ struct Frame {
         case ping = 1, pong, arm, disarm, enter, accept, leave, move, button, key, scroll
         case hello, confirm, profile, clipboard, wake, sleepDisplay, forget, saved, powerError, selectDisplay
 
-        case desktopAction, desktopReceipt, clipboardUpdate
+        case desktopAction, desktopReceipt, clipboardUpdate, locatePointer
 
         var limit: Int {
             switch self {

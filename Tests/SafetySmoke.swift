@@ -38,7 +38,11 @@ extension Smoke {
         func enter() {
             a.sessionActive = true
             b.sessionActive = true
-            host.enable()
+            if host.recovering {
+                check(wait(3) { host.armed && host.phase == .local }, "unlocked controller resumes locally")
+            } else {
+                host.enable()
+            }
             peer.enable()
             host.switchToPeer()
             check(host.phase == .controlling && peer.phase == .receiving, "safety test established handoff")
@@ -65,6 +69,21 @@ extension Smoke {
         check(wait(0.15) { !host.armed } && motionSent == 0 && peer.phase == .local,
               "queued controller motion is revalidated at flush")
 
+        enter()
+        host.setSleeping(true)
+        check(!host.armed && host.recovering && a.handler == nil && !a.cursorCaptured && !peer.peerArmed,
+              "display sleep immediately stops sharing and releases control")
+        check(!wait(1.4) { host.armed }, "a sleeping display never auto-arms even if the session is active")
+        a.keysHeld = true
+        host.setSleeping(false)
+        check(!wait(1.5) { host.armed }, "wake waits for the user to release keys")
+        a.keysHeld = false
+        check(wait(3) { host.armed && peer.peerArmed } && host.phase == .local && !a.cursorCaptured,
+              "wake resumes locally after stable input")
+        host.setSleeping(true)
+        shortcuts.press(.standard)
+        host.setSleeping(false)
+        check(!host.requested && !wait(1.5) { host.armed }, "emergency cancellation survives wake")
         enter()
         let priorPauses = pauses
         a.secureInput = true
